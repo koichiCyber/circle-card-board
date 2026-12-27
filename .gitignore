@@ -3,3 +3,10 @@ dist/
 .vite/
 *.local
 *.log
+
+# Blender scenes: rebuilt by the scripts in art/
+*.blend
+*.blend1
+__pycache__/
+# Seated suspects: no longer at the table, rebuilt by art/export_seated.py
+public/models/s[0-5].glb

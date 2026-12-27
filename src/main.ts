@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import './style.css';
 import { SoundEngine } from './audio/SoundEngine';
 import { BoardStateManager } from './game/boardState';
+import { getActionBlock } from './game/evidence';
 import { BoardScene } from './scene/BoardScene';
 import { CardManager } from './scene/CardManager';
 import type { CardCategory, GameMode, LangMode } from './types';
@@ -77,9 +78,6 @@ function bootstrap(): void {
     onSetLang: (lang: LangMode) => {
       stateManager.setLang(lang);
     },
-    onCycleNote: (cardKey: string) => {
-      stateManager.cycleNotebookMark(cardKey);
-    },
     onToggleNotebook: () => {
       soundEngine.playCardSnap();
       stateManager.toggleNotebook();
@@ -142,6 +140,13 @@ function bootstrap(): void {
     }
     currentHoveredCardId = cardId;
     cardManager.setHoveredCard(cardId);
+
+    // Large readable copy, only for cards this player is allowed to see.
+    const snapshot = stateManager.getSnapshot();
+    const isOwn =
+      cardId !== null &&
+      snapshot.cards.some((c) => c.id === cardId && c.ownerSeat === snapshot.localSeat);
+    hud.setCardPreview(isOwn ? cardManager.getCardFaceCanvas(cardId) : null);
   });
 
   boardScene.onCardClick((cardId) => {
@@ -199,6 +204,7 @@ function bootstrap(): void {
       stateManager.setPovMode('table');
       return;
     }
+    if (getActionBlock(snapshot, action)) return;
     const { s, w, l } = snapshot.selectedHypothesis;
     if (!s || !w || !l) return;
     if (action === 'suggest') {
@@ -208,9 +214,9 @@ function bootstrap(): void {
     }
   });
 
-  boardScene.onNotebookCellClick((cardKey) => {
+  boardScene.onNotebookCellClick((cardKey, seat) => {
     soundEngine.playPin();
-    stateManager.cycleNotebookMark(cardKey);
+    stateManager.cycleNotebookMark(cardKey, seat);
   });
 
   boardScene.onNotebookOutsideClick(() => {
@@ -288,6 +294,8 @@ function bootstrap(): void {
       stateManager.toggleNotebook();
     } else if (event.key === 'b' || event.key === 'B') {
       stateManager.togglePovMode();
+    } else if (event.key === 'h' || event.key === 'H') {
+      hud.toggleHistory();
     } else if (event.key === 'Escape') {
       const snap = stateManager.getSnapshot();
       if (snap.gunAiming) {
@@ -412,12 +420,22 @@ function bootstrap(): void {
       prevTurnTimeLeft = 30;
     }
     prevPhase = snapshot.phase;
+    const inActivePlay =
+      snapshot.phase === 'play' && snapshot.gameStatus === 'playing';
+    const highTension =
+      snapshot.gunAiming ||
+      snapshot.pending?.disprover === snapshot.localSeat ||
+      (snapshot.activeSeat === snapshot.localSeat &&
+        !snapshot.pending &&
+        snapshot.turnTimeLeft <= 8);
+    soundEngine.updateTension(inActivePlay, highTension);
     hud.update(snapshot);
   });
 
   window.addEventListener('beforeunload', () => {
     window.removeEventListener('keydown', handleKeyDown);
     sceneContainer.removeEventListener('dblclick', handleDblClick);
+    soundEngine.dispose();
     stateManager.dispose();
   });
 }

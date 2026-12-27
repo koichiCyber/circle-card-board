@@ -1,19 +1,20 @@
 import {
+  INVESTIGATORS,
   ALL_MANOR_CARDS,
   MANOR_CARD_BY_KEY,
   MANOR_LOCATIONS,
-  MANOR_ROLES,
   MANOR_SUSPECTS,
   MANOR_WEAPONS,
   type BoardSlot,
   type BoardStateSnapshot,
+  type CategoryCount,
   type CardCategory,
   type CardData,
   type GameMode,
   type GamePhase,
   type GameRuleHooks,
   type LangMode,
-  type LogEntry,
+  type HistoryEntry,
   type NotebookMark,
   type PendingDisprove,
   type PovMode,
@@ -23,6 +24,10 @@ import {
   type SeenCardRecord,
   type TableAnimationEvent,
 } from '../types';
+
+import { BALANCE } from './balance';
+import { deduce, type Deduction } from './deduction';
+import { accompliceMinRound, notebookMarkKey } from './evidence';
 
 export type BoardStateListener = (snapshot: BoardStateSnapshot) => void;
 
@@ -50,16 +55,21 @@ const CATEGORY_COLORS: Record<CardCategory, string> = {
   location: '#0d9488',
 };
 
-const CATEGORY_LABELS: Record<CardCategory, { vi: string; en: string }> = {
-  suspect: { vi: 'suspect', en: 'suspect' },
-  weapon: { vi: 'weapon', en: 'weapon' },
-  location: { vi: 'location', en: 'location' },
-};
-
-const DEFAULT_PLAYER_NAMES = ['Detective 1', 'Detective 2', 'Detective 3', 'Detective 4'];
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 const BOARD_SLOTS_PER_SEAT = 3;
 const TURN_TIME_MAX = 30;
+
+function shuffledCrew(): string[] {
+  const names = INVESTIGATORS.map((p) => p.name);
+  for (let i = names.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [names[i], names[j]] = [names[j], names[i]];
+  }
+  return names;
+}
+
+/** How far round the table from you the nearest opponent sits, with four or more players. */
+const OPPONENT_ARC_START = (103 * Math.PI) / 180;
 const AI_THINK_DELAY_MS = 1400;
 const AI_END_TURN_DELAY_MS = 1500;
 const SUGGEST_STEP_DELAY_MS = 750;
@@ -91,17 +101,24 @@ export class BoardStateManager {
   private aiTimer: number | null = null;
   private turnTimerId: number | null = null;
   private timerPaused = false;
-  private aiRecentTriplets: Record<number, Set<string>> = {};
 
   public setTimerPaused(paused: boolean): void {
     this.timerPaused = paused;
   }
   private phase: GamePhase = 'menu';
   private roomCode = '';
-  private playerNames: string[] = [...DEFAULT_PLAYER_NAMES];
+  /** The bots' order at the table, shuffled for each room. */
+  private crew: string[] = shuffledCrew();
+  private roomsOpened = 0;
+  private playerNames: string[] = ['Detective', ...this.crew.slice(0, 3)];
   private hostSeat = 0;
   private lang: LangMode = 'en';
-  private log: LogEntry[] = [];
+  private history: HistoryEntry[] = [];
+  private failedAccusations: Array<[string, string, string]> = [];
+  private countsBySeat: Record<number, CategoryCount[]> = {};
+  /** Seats publicly shown not to be the Accomplice (used a good role's power, cleared by an arrest or shot). */
+  private clearedSeats = new Set<number>();
+  private noticed = new Map<string, boolean>();
   private nbMarksBySeat: Record<number, Record<string, NotebookMark>> = {};
 
   private seatCount: number;
@@ -117,7 +134,6 @@ export class BoardStateManager {
   private rolesBySeat: Record<number, RoleType> = {};
   private secretsBySeat: Record<number, string[]> = {};
   private seenBySeat: Record<number, SeenCardRecord[]> = {};
-  private notesBySeat: Record<number, string[]> = {};
   private usedBySeat: Record<number, SeatUsageState> = {};
   private pending: PendingDisprove | null = null;
   private pendingSearchOrder: number[] = [];
@@ -164,17 +180,9 @@ export class BoardStateManager {
     return this.playerNames[seat] || `Seat ${seat + 1}`;
   }
 
-  private pushLog(vi: string, en: string): void {
-    this.log.push({ vi, en });
-    if (this.log.length > 200) {
-      this.log.shift();
-    }
-  }
-
   private initEmptySeatMaps(): void {
     for (let seat = 0; seat < this.seatCount; seat++) {
       this.seenBySeat[seat] = this.seenBySeat[seat] ?? [];
-      this.notesBySeat[seat] = this.notesBySeat[seat] ?? [];
       this.usedBySeat[seat] = this.usedBySeat[seat] ?? {
         power: false,
         lie: false,
@@ -212,11 +220,11 @@ export class BoardStateManager {
       if (this.phase !== 'play' || this.gameStatus !== 'playing') {
         return;
       }
-      if (this.timerPaused || this.pending || this.activeSeat !== this.localSeat) {
-        return;
-      }
+      if (this.timerPaused || this.pending) return;
       this.turnTimeLeft = Math.max(0, this.turnTimeLeft - 1);
-      if (this.turnTimeLeft <= 0) {
+      // Bots show the same clock, but they always finish on their own
+      if (this.turnTimeLeft <= 0 && this.activeSeat === this.localSeat) {
+        this.lastClueMessage = 'Time ran out, so your turn ended.';
         this.endTurn();
       } else {
         this.notifyListenersOnly();
@@ -266,24 +274,20 @@ export class BoardStateManager {
         ) {
           return;
         }
-        if (this.pending.canLie && this.pending.kind === 'suggest') {
-          const shouldWithhold =
-            this.round >= 3 || this.pending.matchCardKeys.length >= 2;
-          if (shouldWithhold) {
-            this.withholdAsAccomplice();
-            return;
-          }
-        }
         const keys = this.pending.matchCardKeys;
-        const alreadySeen = new Set(
-          (this.seenBySeat[this.pending.suggester] ?? []).map((r) => r.cardKey)
+        // Repeat a card this player has seen, else the one most others have seen
+        const suggester = this.pending.suggester;
+        const holder = this.pending.disprover;
+        const exposure = (key: string): number => {
+          let score = Math.random();
+          for (let s = 0; s < this.seatCount; s++) {
+            if (this.hasSeen(s, key, holder)) score += s === suggester ? 100 : 1;
+          }
+          return score;
+        };
+        this.disproveWithCard(
+          keys.reduce((a, b) => (exposure(b) > exposure(a) ? b : a))
         );
-        const recycled = keys.filter((k) => alreadySeen.has(k));
-        const pool = recycled.length > 0 ? recycled : keys;
-        const pickKey = pool[Math.floor(Math.random() * pool.length)];
-        if (pickKey) {
-          this.disproveWithCard(pickKey);
-        }
       }, AI_DISPROVE_DELAY_MS);
       return;
     }
@@ -314,7 +318,10 @@ export class BoardStateManager {
           ) {
             return;
           }
-          this.endTurn();
+          // What the suggestion revealed may already settle the case
+          if (!this.tryAiAccuse(this.activeSeat, this.thinkFor(this.activeSeat))) {
+            this.endTurn();
+          }
         }, AI_END_TURN_DELAY_MS);
       }
     }
@@ -344,159 +351,209 @@ export class BoardStateManager {
       )
       .map((c) => c.cardKey);
 
-    if (matchKeys.length > 0) {
+    // A lying bot must look exactly like a player who has nothing
+    if (matchKeys.length > 0 && this.aiWantsToLie(seat, matchKeys)) {
+      this.usedBySeat[seat].lie = true;
+    } else if (matchKeys.length > 0) {
       this.pending.disprover = seat;
       this.pending.checkingSeat = null;
       this.pending.matchCardKeys = matchKeys;
-      this.pending.canLie =
-        this.rolesOn &&
-        this.rolesBySeat[seat] === 'accomplice' &&
-        !this.usedBySeat[seat].lie;
+      this.pending.canLie = this.canLie(seat);
       if (seat === this.localSeat) {
         this.povMode = 'table';
       }
-      this.lastClueMessage = `${this.playerName(seat)} must disprove!`;
       this.notify();
       return;
     }
 
-    this.pending.checkedSeats.push(seat);
-    this.pendingSearchPos += 1;
-
-    if (this.pendingSearchPos < this.pendingSearchOrder.length) {
-      const nextSeat = this.pendingSearchOrder[this.pendingSearchPos];
-      this.pending.checkingSeat = nextSeat;
-      this.lastClueMessage = `${this.playerName(seat)} has none — Checking ${this.playerName(nextSeat)}...`;
-      this.notify();
-      return;
-    }
-
-    this.pending = null;
-    this.pushLog(
-      'Nobody could disprove the suggestion!',
-      'Nobody could disprove the suggestion!'
-    );
-    this.lastClueMessage = 'Nobody could disprove the suggestion!';
+    this.passPending(seat);
     this.notify();
   }
 
-  private runAiTurnAction(aiSeat: number): void {
-    // AI shoots Centerpiece Gun only when a player has triggered Withhold (high confidence)
-    if (
-      this.rolesOn &&
-      this.round >= 3 &&
-      this.gunBulletsLeft > 0 &&
-      (this.misfiresBySeat[aiSeat] ?? 0) < 1 &&
-      (this.gunCooldownUntilRound[aiSeat] ?? 0) <= this.round &&
-      this.rolesBySeat[aiSeat] !== 'accomplice'
-    ) {
-      const liarTarget = Array.from({ length: this.seatCount }, (_, i) => i).find(
-        (s) =>
-          s !== aiSeat &&
-          !this.eliminatedSeats.includes(s) &&
-          this.usedBySeat[s]?.lie === true
+  /** The seat being asked says it has none; move on, or close the suggestion. */
+  private passPending(seat: number): void {
+    if (!this.pending) return;
+    const entry = this.history[this.history.length - 1];
+    this.pending.checkedSeats.push(seat);
+    entry.passed.push(seat);
+    this.pendingSearchPos += 1;
+
+    if (this.pendingSearchPos < this.pendingSearchOrder.length) {
+      this.pending.checkingSeat = this.pendingSearchOrder[this.pendingSearchPos];
+      return;
+    }
+    entry.done = true;
+    this.pending = null;
+  }
+
+  private hasSeen(viewer: number, cardKey: string, holder: number): boolean {
+    return (this.seenBySeat[viewer] ?? []).some(
+      (r) => r.cardKey === cardKey && r.bySeat === holder
+    );
+  }
+
+  private canLie(seat: number): boolean {
+    return (
+      this.rolesOn && this.rolesBySeat[seat] === 'accomplice' && !this.usedBySeat[seat].lie
+    );
+  }
+
+  private aiWantsToLie(seat: number, matchKeys: string[]): boolean {
+    if (seat <= this.localSeat || !this.canLie(seat)) return false;
+    // Never deny a card someone has already seen: they would know at once
+    for (let viewer = 0; viewer < this.seatCount; viewer++) {
+      if (matchKeys.some((key) => this.hasSeen(viewer, key, seat))) return false;
+    }
+    return Math.random() < BALANCE.lieChance;
+  }
+
+  /** Bots always follow their own exchanges, but miss some of the others. */
+  private botNoticed(seat: number, h: HistoryEntry): boolean {
+    if (h.by === seat || h.answeredBy === seat) return true;
+    return this.rollNoticed(`${seat}|${h.id}`, BALANCE.botAttention);
+  }
+
+  /** Decided once per bot and event, so a bot does not flicker between knowing and not. */
+  private rollNoticed(key: string, chance: number): boolean {
+    let noticed = this.noticed.get(key);
+    if (noticed === undefined) {
+      noticed = Math.random() < chance;
+      this.noticed.set(key, noticed);
+    }
+    return noticed;
+  }
+
+  /** Gives a bot only what a person in that seat would know. */
+  private thinkFor(seat: number): Deduction {
+    const seats = Array.from({ length: this.seatCount }, (_, i) => i);
+    const hands = seats.map((s) =>
+      this.cards.filter((c) => !c.isSecretTarget && c.ownerSeat === s).map((c) => c.cardKey)
+    );
+    const couldBeAccomplice = (s: number): boolean =>
+      s !== seat &&
+      !(
+        this.clearedSeats.has(s) &&
+        this.rollNoticed(`${seat}|cleared|${s}`, BALANCE.botNoticesCleared)
+      ) &&
+      // In Team mode the game would have ended if an eliminated player were the Accomplice
+      !(this.mode === 'team' && this.eliminatedSeats.includes(s));
+    return deduce({
+      seat,
+      handSizes: hands.map((h) => h.length),
+      hand: hands[seat],
+      secrets: this.secretsBySeat[seat] ?? [],
+      seen: this.seenBySeat[seat] ?? [],
+      counts: this.countsBySeat[seat] ?? [],
+      history: this.history.filter((h) => this.botNoticed(seat, h)),
+      failedAccusations: this.failedAccusations,
+      possibleAccomplices:
+        this.rolesOn && this.rolesBySeat[seat] !== 'accomplice'
+          ? seats.filter(couldBeAccomplice)
+          : [],
+    });
+  }
+
+  private tryAiAccuse(seat: number, mind: Deduction): boolean {
+    let needed = this.round >= this.maxRounds ? BALANCE.accuseLastRoundAt : BALANCE.accuseAt;
+    if (this.rolesOn && this.rolesBySeat[seat] === 'accomplice') {
+      if (this.round < accompliceMinRound(this.mode, this.seatCount)) return false;
+      if (this.mode === 'team') needed = BALANCE.seizeAt;
+    }
+    if (mind.confidence < needed) return false;
+    this.accuse(mind.best.s, mind.best.w, mind.best.l);
+    return true;
+  }
+
+  private runAiTurnAction(seat: number): void {
+    const mind = this.thinkFor(seat);
+    const role = this.rolesOn ? this.rolesBySeat[seat] : null;
+    const usage = this.usedBySeat[seat];
+    const others = Array.from({ length: this.seatCount }, (_, i) => i).filter((s) => s !== seat);
+    const aliveOthers = others.filter((s) => !this.eliminatedSeats.includes(s));
+
+    if (this.tryAiAccuse(seat, mind)) return;
+
+    // Act against a suspected Accomplice
+    if (role && role !== 'accomplice' && aliveOthers.length > 0) {
+      const target = aliveOthers.reduce((a, b) =>
+        mind.accompliceChance[b] > mind.accompliceChance[a] ? b : a
       );
-      if (liarTarget !== undefined) {
-        this.shootPlayer(liarTarget);
+      const suspicion = mind.accompliceChance[target];
+      if (role === 'police' && !usage.power && suspicion >= BALANCE.arrestAt) {
+        this.useRolePower(target);
+        return;
+      }
+      const gunReady =
+        this.gunBulletsLeft > 0 &&
+        (this.misfiresBySeat[seat] ?? 0) === 0 &&
+        this.gunBlock(seat) === null;
+      if (gunReady && suspicion >= BALANCE.shootAt) {
+        this.shootPlayer(target);
         return;
       }
     }
 
-    const known = new Set<string>();
-    for (const c of this.cards) {
-      if (!c.isSecretTarget && c.ownerSeat === aiSeat) {
-        known.add(c.cardKey);
-      }
-    }
-    for (const rec of this.seenBySeat[aiSeat] ?? []) {
-      known.add(rec.cardKey);
-    }
-    for (const sec of this.secretsBySeat[aiSeat] ?? []) {
-      known.add(sec);
-    }
-
-    const unknownS = MANOR_SUSPECTS.map((c) => c.id).filter((id) => !known.has(id));
-    const unknownW = MANOR_WEAPONS.map((c) => c.id).filter((id) => !known.has(id));
-    const unknownL = MANOR_LOCATIONS.map((c) => c.id).filter((id) => !known.has(id));
-
-    // If AI has narrowed down to exactly 1 suspect, 1 weapon, and 1 location, accuse!
-    if (unknownS.length === 1 && unknownW.length === 1 && unknownL.length === 1) {
-      const role = this.rolesBySeat[aiSeat];
-      const minRound = this.mode === 'team' ? 4 : 5;
-      const canAccuseNow =
-        !this.rolesOn || role !== 'accomplice' || this.round >= minRound;
-      if (canAccuseNow) {
-        this.accuse(unknownS[0], unknownW[0], unknownL[0]);
-        return;
-      }
+    // Spend information powers where the most is still unknown
+    const questions = others
+      .flatMap((s) =>
+        (['suspect', 'weapon', 'location'] as const).map((cat) => ({
+          seat: s,
+          cat,
+          open: mind.openCount(s, cat) + Math.random() * 0.5,
+        }))
+      )
+      .sort((a, b) => b.open - a.open);
+    if (role === 'detective' && usage.lastRound !== this.round) {
+      this.useRolePower(questions[0].seat, questions[0].cat);
+      if (this.pending) return;
+    } else if (role === 'reporter' && !usage.power && this.round >= 2) {
+      this.useRolePower(questions[0].seat, questions[0].cat);
+    } else if (role === 'innocent' && !usage.power && this.round >= 2) {
+      this.useRolePower();
     }
 
-    // Smart AI Role Power usage before suggesting
-    if (this.rolesOn) {
-      const role = this.rolesBySeat[aiSeat];
-      const usage = this.usedBySeat[aiSeat] ?? { power: false, lie: false, lastRound: 0 };
-      const aliveOthers = Array.from({ length: this.seatCount }, (_, i) => i).filter(
-        (s) => s !== aiSeat && !this.eliminatedSeats.includes(s)
-      );
-      const catsRanked: Array<{ cat: CardCategory; count: number }> = [
-        { cat: 'suspect' as const, count: unknownS.length },
-        { cat: 'weapon' as const, count: unknownW.length },
-        { cat: 'location' as const, count: unknownL.length },
-      ].sort((a, b) => b.count - a.count);
-      const bestCat = catsRanked[0].cat;
-
-      if (role === 'detective' && usage.lastRound !== this.round && aliveOthers.length > 0) {
-        const target = aliveOthers[Math.floor(Math.random() * aliveOthers.length)];
-        const okPower = this.useRolePower(target, bestCat);
-        if (okPower && this.pending) {
-          return;
-        }
-      } else if (role === 'reporter' && !usage.power && this.round >= 2 && aliveOthers.length > 0) {
-        const target = aliveOthers[Math.floor(Math.random() * aliveOthers.length)];
-        this.useRolePower(target, bestCat);
-      } else if (
-        role === 'innocent' &&
-        !usage.power &&
-        unknownS.length + unknownW.length + unknownL.length > 5
-      ) {
-        this.useRolePower();
-      } else if (role === 'police' && !usage.power && this.round >= 3) {
-        const suspectLiar = aliveOthers.find((s) => this.usedBySeat[s]?.lie);
-        if (suspectLiar !== undefined) {
-          this.useRolePower(suspectLiar);
-          return;
-        }
-      }
-    }
-
-    const pickFrom = (preferred: string[], fallback: readonly { id: string }[]): string => {
-      const pool = preferred.length > 0 ? preferred : fallback.map((c) => c.id);
-      return pool[Math.floor(Math.random() * pool.length)];
-    };
-
-    if (!this.aiRecentTriplets[aiSeat]) {
-      this.aiRecentTriplets[aiSeat] = new Set<string>();
-    }
-    const seenTriplets = this.aiRecentTriplets[aiSeat];
-    let s = pickFrom(unknownS, MANOR_SUSPECTS);
-    let w = pickFrom(unknownW, MANOR_WEAPONS);
-    let l = pickFrom(unknownL, MANOR_LOCATIONS);
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const key = `${s}|${w}|${l}`;
-      if (!seenTriplets.has(key)) {
-        seenTriplets.add(key);
-        break;
-      }
-      s = pickFrom(unknownS, MANOR_SUSPECTS);
-      w = pickFrom(unknownW, MANOR_WEAPONS);
-      l = pickFrom(unknownL, MANOR_LOCATIONS);
-    }
-    seenTriplets.add(`${s}|${w}|${l}`);
-
-    const ok = this.suggest(s, w, l);
-    if (!ok) {
+    const pick = this.chooseAiSuggestion(seat, mind);
+    if (!this.suggest(pick.s, pick.w, pick.l)) {
       this.endTurn();
     }
+  }
+
+  /**
+   * Asks about cards that may be the answer. For a category that is already
+   * settled it names a card nobody can show, so the reply is about the others.
+   */
+  private chooseAiSuggestion(
+    seat: number,
+    mind: Deduction
+  ): { s: string; w: string; l: string } {
+    const own = new Set(this.cards.filter((c) => c.ownerSeat === seat).map((c) => c.cardKey));
+    const isAccomplice = this.rolesOn && this.rolesBySeat[seat] === 'accomplice';
+    const choose = (defs: readonly { id: string }[]): string => {
+      const ids = defs.map((d) => d.id);
+      const open = ids.filter((id) => mind.solutionChance[id] > 0.001);
+      const settled = open.length === 1;
+      const mine = ids.filter((id) => own.has(id));
+      // The Accomplice avoids naming the true card, which would point others to it
+      if (settled && isAccomplice) {
+        const cover = mine.length > 0 ? mine : ids.filter((id) => id !== open[0]);
+        return cover[Math.floor(Math.random() * cover.length)];
+      }
+      if (settled && mine.length > 0 && Math.random() < 0.5) {
+        return mine[Math.floor(Math.random() * mine.length)];
+      }
+      return open.reduce(
+        (best, id) => {
+          const score = mind.solutionChance[id] + Math.random() * 0.15;
+          return score > best.score ? { id, score } : best;
+        },
+        { id: open[0], score: -1 }
+      ).id;
+    };
+    return {
+      s: choose(MANOR_SUSPECTS),
+      w: choose(MANOR_WEAPONS),
+      l: choose(MANOR_LOCATIONS),
+    };
   }
 
   private notifyListenersOnly(): void {
@@ -522,11 +579,6 @@ export class BoardStateManager {
       seenCopy[Number(k)] = v.map((r) => ({ ...r }));
     }
 
-    const notesCopy: Record<number, string[]> = {};
-    for (const [k, v] of Object.entries(this.notesBySeat)) {
-      notesCopy[Number(k)] = [...v];
-    }
-
     const usedCopy: Record<number, SeatUsageState> = {};
     for (const [k, v] of Object.entries(this.usedBySeat)) {
       usedCopy[Number(k)] = { ...v };
@@ -543,8 +595,12 @@ export class BoardStateManager {
       playerNames: [...this.playerNames],
       hostSeat: this.hostSeat,
       lang: this.lang,
-      log: this.log.map((entry) => ({ ...entry })),
+      history: this.history.map((h) => ({ ...h, passed: [...h.passed] })),
       nbMarksBySeat: nbMarksCopy,
+      countsBySeat: Object.fromEntries(
+        Object.entries(this.countsBySeat).map(([k, v]) => [k, v.map((c) => ({ ...c }))])
+      ),
+      clearedSeats: [...this.clearedSeats],
       localSeat: this.localSeat,
       seatCount: this.seatCount,
       activeSeat: this.activeSeat,
@@ -558,7 +614,6 @@ export class BoardStateManager {
       rolesBySeat: { ...this.rolesBySeat },
       secretsBySeat: secretsCopy,
       seenBySeat: seenCopy,
-      notesBySeat: notesCopy,
       usedBySeat: usedCopy,
       pending: this.pending
         ? {
@@ -601,10 +656,12 @@ export class BoardStateManager {
   }
 
   public createRoom(hostName: string): void {
-    const cleanHost = hostName.trim().slice(0, 16) || 'Detective 1';
+    const cleanHost = hostName.trim().slice(0, 16) || 'Detective';
+    // The first room keeps the crew whose models already loaded behind the menu
+    if (this.roomsOpened++ > 0) this.crew = shuffledCrew();
     this.roomCode = generateRoomCode();
     this.hostSeat = 0;
-    this.playerNames = [cleanHost, 'Detective 2', 'Detective 3', 'Detective 4'];
+    this.playerNames = [cleanHost, ...this.crew.slice(0, 3)];
     this.seatCount = this.playerNames.length;
     this.rolesSetting = true;
     this.rolesOn = this.seatCount >= 3;
@@ -613,7 +670,6 @@ export class BoardStateManager {
     this.phase = 'lobby';
     this.slots = this.generateCircularSlots(this.seatCount);
     this.cards = [];
-    this.log = [];
     this.notify();
   }
 
@@ -626,20 +682,25 @@ export class BoardStateManager {
     const cleanName = name.trim().slice(0, 16) || 'Guest';
     this.roomCode = cleanCode;
     this.hostSeat = 0;
-    this.playerNames = ['Host', cleanName, 'Detective 3', 'Detective 4'];
+    this.playerNames = ['Host', cleanName, ...this.crew.slice(0, 2)];
     this.seatCount = this.playerNames.length;
     this.rolesSetting = true;
     this.rolesOn = this.seatCount >= 3;
     this.phase = 'lobby';
     this.slots = this.generateCircularSlots(this.seatCount);
     this.cards = [];
-    this.log = [];
     this.notify();
+  }
+
+  private nextCrewName(): string {
+    return (
+      this.crew.find((n) => !this.playerNames.includes(n)) ?? `Guest ${this.playerNames.length + 1}`
+    );
   }
 
   public addLobbyPlayer(name: string): boolean {
     if (this.playerNames.length >= 6) return false;
-    const clean = name.trim().slice(0, 16) || `Detective ${this.playerNames.length + 1}`;
+    const clean = name.trim().slice(0, 16) || this.nextCrewName();
     this.playerNames.push(clean);
     this.seatCount = this.playerNames.length;
     this.rolesOn = this.rolesSetting && this.seatCount >= 3;
@@ -692,7 +753,6 @@ export class BoardStateManager {
     this.cards = [];
     this.lastAnimation = null;
     this.selectedHypothesis = { s: null, w: null, l: null };
-    this.aiRecentTriplets = {};
     this.notebookOpen = false;
     this.povMode = 'table';
     this.gunAiming = false;
@@ -706,14 +766,21 @@ export class BoardStateManager {
     this.roomCode = '';
     this.pending = null;
     this.cards = [];
-    this.log = [];
     this.lastAnimation = null;
     this.selectedHypothesis = { s: null, w: null, l: null };
-    this.aiRecentTriplets = {};
     this.notebookOpen = false;
     this.povMode = 'table';
     this.gunAiming = false;
     this.notify();
+  }
+
+  /** Why the revolver cannot be used by this seat right now, or null. */
+  private gunBlock(seat: number): string | null {
+    if (this.seatCount < BALANCE.gunMinPlayers) {
+      return `The revolver needs at least ${BALANCE.gunMinPlayers} players.`;
+    }
+    const readyRound = Math.max(BALANCE.gunFromRound, this.gunCooldownUntilRound[seat] ?? 0);
+    return this.round < readyRound ? `The revolver is locked until round ${readyRound}.` : null;
   }
 
   public toggleGunAim(): boolean {
@@ -728,9 +795,9 @@ export class BoardStateManager {
     ) {
       return false;
     }
-    const cooldownUntil = this.gunCooldownUntilRound[this.localSeat] ?? 0;
-    if (this.round < cooldownUntil) {
-      this.lastClueMessage = `Revolver is on cooldown until Round ${cooldownUntil}.`;
+    const gunBlock = this.gunBlock(this.localSeat);
+    if (gunBlock) {
+      this.lastClueMessage = gunBlock;
       this.notify();
       return false;
     }
@@ -757,9 +824,9 @@ export class BoardStateManager {
     ) {
       return false;
     }
-    const cooldownUntil = this.gunCooldownUntilRound[this.activeSeat] ?? 0;
-    if (this.round < cooldownUntil) {
-      this.lastClueMessage = `Revolver is on cooldown until Round ${cooldownUntil}.`;
+    const gunBlock = this.gunBlock(this.activeSeat);
+    if (gunBlock) {
+      this.lastClueMessage = gunBlock;
       this.notify();
       return false;
     }
@@ -782,10 +849,9 @@ export class BoardStateManager {
       this.eliminatedSeats.push(targetSeat);
       if (this.mode === 'team') {
         const msg = `BANG! ${this.playerName(this.activeSeat)} shot ${this.playerName(targetSeat)} (the Accomplice)! The Good team wins!`;
-        this.finishGame(msg, msg);
+        this.finishGame(msg);
       } else {
         const msg = `BANG! ${this.playerName(this.activeSeat)} shot ${this.playerName(targetSeat)} (the Accomplice)!`;
-        this.pushLog(msg, msg);
         this.lastClueMessage = msg;
         if (!this.checkEndCondition()) {
           this.advanceTurnInternal();
@@ -843,13 +909,12 @@ export class BoardStateManager {
       misfireEliminated,
     };
 
+    this.clearedSeats.add(targetSeat);
+
     const misfireMsg = `Misfire! ${this.playerName(this.activeSeat)} shot an innocent and leaked ${leakedLabel} to everyone!`;
-    this.pushLog(misfireMsg, misfireMsg);
 
     if (misfireEliminated) {
       this.eliminatedSeats.push(this.activeSeat);
-      const elimMsg = `2nd Misfire! ${this.playerName(this.activeSeat)} is eliminated!`;
-      this.pushLog(elimMsg, elimMsg);
       this.lastClueMessage = `Misfire! ${this.playerName(this.activeSeat)} leaked ${leakedLabel} and is ELIMINATED!`;
       if (this.checkEndCondition()) {
         this.notify();
@@ -897,12 +962,13 @@ export class BoardStateManager {
     this.notify();
   }
 
-  public cycleNotebookMark(cardKey: string): void {
+  public cycleNotebookMark(cardKey: string, columnSeat: number): void {
+    const markKey = notebookMarkKey(cardKey, columnSeat);
     const order: NotebookMark[] = ['', 'x', 'q', 'v'];
     const seatMarks = this.nbMarksBySeat[this.localSeat] ?? {};
-    const current = seatMarks[cardKey] ?? '';
+    const current = seatMarks[markKey] ?? '';
     const next = order[(order.indexOf(current) + 1) % order.length];
-    seatMarks[cardKey] = next;
+    seatMarks[markKey] = next;
     this.nbMarksBySeat[this.localSeat] = seatMarks;
     this.notify();
   }
@@ -920,7 +986,7 @@ export class BoardStateManager {
     if (newSeatCount !== undefined) {
       this.seatCount = this.clampSeatCount(newSeatCount);
       while (this.playerNames.length < this.seatCount) {
-        this.playerNames.push(`Detective ${this.playerNames.length + 1}`);
+        this.playerNames.push(this.nextCrewName());
       }
       if (this.playerNames.length > this.seatCount) {
         this.playerNames = this.playerNames.slice(0, this.seatCount);
@@ -938,9 +1004,13 @@ export class BoardStateManager {
     this.rolesBySeat = {};
     this.secretsBySeat = {};
     this.seenBySeat = {};
-    this.notesBySeat = {};
     this.usedBySeat = {};
     this.nbMarksBySeat = {};
+    this.history = [];
+    this.failedAccusations = [];
+    this.countsBySeat = {};
+    this.clearedSeats = new Set();
+    this.noticed.clear();
     this.pending = null;
     this.pendingSearchOrder = [];
     this.pendingSearchPos = 0;
@@ -960,7 +1030,6 @@ export class BoardStateManager {
     this.gunAiming = false;
     this.misfiresBySeat = {};
     this.gunCooldownUntilRound = {};
-    this.log = [];
 
     this.slots = this.generateCircularSlots(this.seatCount);
 
@@ -996,7 +1065,6 @@ export class BoardStateManager {
     const shuffledRoles = shuffleArray(ROLE_ORDER.slice(0, this.seatCount));
     for (let seat = 0; seat < this.seatCount; seat++) {
       this.seenBySeat[seat] = [];
-      this.notesBySeat[seat] = [];
       this.usedBySeat[seat] = { power: false, lie: false, retry: false };
       this.nbMarksBySeat[seat] = {};
       this.misfiresBySeat[seat] = 0;
@@ -1053,8 +1121,6 @@ export class BoardStateManager {
     });
 
     this.cards = cards;
-    const startMsg = `New game with ${this.seatCount} players, ${this.rolesOn ? (this.mode === 'team' ? 'Team mode' : 'Free-for-all') : 'no roles'}. ${this.playerName(0)} goes first.`;
-    this.pushLog(startMsg, startMsg);
     if (this.phase === 'play') {
       this.startTurnTimer();
     }
@@ -1103,13 +1169,18 @@ export class BoardStateManager {
       });
     }
 
-    const sectorSpan = (Math.PI * 2) / seatCount;
+    // Seat 0 gets the near side of the table to itself. The others share the far side,
+    // so from your chair every opponent is in view, even with six players.
+    const evenSpan = (Math.PI * 2) / seatCount;
+    const firstAngle = seatCount > 3 ? Math.max(evenSpan, OPPONENT_ARC_START) : evenSpan;
+    const sectorSpan =
+      seatCount > 3 ? (Math.PI * 2 - firstAngle * 2) / (seatCount - 2) : evenSpan;
     const boardRadius = 3.95;
     const handRadius = 5.95;
     const handSlotsPerSeat = Math.max(5, Math.ceil(18 / seatCount));
 
     for (let seat = 0; seat < seatCount; seat++) {
-      const seatAngle = seat * sectorSpan;
+      const seatAngle = seat === 0 ? 0 : firstAngle + (seat - 1) * sectorSpan;
 
       const boardArcStep = Math.min(0.32, sectorSpan * 0.22);
       const boardHalf = (BOARD_SLOTS_PER_SEAT - 1) / 2;
@@ -1199,8 +1270,18 @@ export class BoardStateManager {
       seat: this.activeSeat,
       cardKeys: [s, w, l],
     };
-    const suggestMsg = `${this.playerName(this.activeSeat)} suggests: ${cardEn(s)} · ${cardEn(w)} · ${cardEn(l)}`;
-    this.pushLog(suggestMsg, suggestMsg);
+
+    this.history.push({
+      id: this.animCounter,
+      round: this.round,
+      by: this.activeSeat,
+      s,
+      w,
+      l,
+      passed: [],
+      answeredBy: null,
+      done: false,
+    });
 
     const order: number[] = [];
     for (let k = 1; k < this.seatCount; k++) {
@@ -1209,12 +1290,11 @@ export class BoardStateManager {
     this.pendingSearchOrder = order;
     this.pendingSearchPos = 0;
 
-    const firstSeat = order[0] ?? null;
     this.pending = {
       kind: 'suggest',
       suggester: this.activeSeat,
       disprover: null,
-      checkingSeat: firstSeat,
+      checkingSeat: order[0],
       checkedSeats: [],
       s,
       w,
@@ -1222,13 +1302,6 @@ export class BoardStateManager {
       matchCardKeys: [],
       canLie: false,
     };
-
-    if (firstSeat !== null) {
-      this.lastClueMessage = `${this.playerName(this.activeSeat)} suggested ${cardEn(s)} · ${cardEn(w)} · ${cardEn(l)} — Checking ${this.playerName(firstSeat)}...`;
-    } else {
-      this.pending = null;
-      this.lastClueMessage = `${this.playerName(this.activeSeat)} suggested ${cardEn(s)} · ${cardEn(w)} · ${cardEn(l)} — Nobody could disprove!`;
-    }
 
     this.notify();
     return true;
@@ -1257,9 +1330,17 @@ export class BoardStateManager {
       faceUpToLocal: suggester === this.localSeat || disprover === this.localSeat,
     };
 
-    const showMsg = `${this.playerName(disprover)} secretly showed ${this.playerName(suggester)} a card.`;
-    this.pushLog(showMsg, showMsg);
-    this.lastClueMessage = `${this.playerName(disprover)} showed ${cardEn(cardKey)} to ${this.playerName(suggester)}.`;
+    if (kind === 'suggest') {
+      const entry = this.history[this.history.length - 1];
+      entry.answeredBy = disprover;
+      entry.done = true;
+    }
+    // Only the two players involved learn which card it was
+    if (suggester === this.localSeat) {
+      this.lastClueMessage = `${this.playerName(disprover)} showed you ${cardEn(cardKey)}.`;
+    } else if (disprover === this.localSeat) {
+      this.lastClueMessage = `You showed ${this.playerName(suggester)} ${cardEn(cardKey)}.`;
+    }
     this.pending = null;
     this.notify();
     return true;
@@ -1277,24 +1358,10 @@ export class BoardStateManager {
 
     const liar = this.pending.disprover;
     this.usedBySeat[liar].lie = true;
-    this.pending.checkedSeats.push(liar);
     this.pending.disprover = null;
     this.pending.matchCardKeys = [];
     this.pending.canLie = false;
-    this.pendingSearchPos += 1;
-
-    const withholdMsg = `${this.playerName(liar)} says they have none.`;
-    this.pushLog(withholdMsg, withholdMsg);
-
-    if (this.pendingSearchPos < this.pendingSearchOrder.length) {
-      const nextSeat = this.pendingSearchOrder[this.pendingSearchPos];
-      this.pending.checkingSeat = nextSeat;
-      this.lastClueMessage = `${this.playerName(liar)} withheld — Checking ${this.playerName(nextSeat)}...`;
-    } else {
-      this.pending = null;
-      this.pushLog('Nobody could disprove the suggestion!', 'Nobody could disprove the suggestion!');
-      this.lastClueMessage = `${this.playerName(liar)} withheld — Nobody could disprove!`;
-    }
+    this.passPending(liar);
 
     this.notify();
     return true;
@@ -1309,7 +1376,7 @@ export class BoardStateManager {
 
     const role = this.rolesBySeat[this.activeSeat];
     if (this.rolesOn && role === 'accomplice') {
-      const minRound = this.mode === 'team' ? 4 : 5;
+      const minRound = accompliceMinRound(this.mode, this.seatCount);
       if (this.round < minRound) {
         this.povMode = 'table';
         this.lastClueMessage = `Accomplice can only seize the answer from Round ${minRound}!`;
@@ -1318,8 +1385,6 @@ export class BoardStateManager {
       }
     }
 
-    const accuseMsg = `${this.playerName(this.activeSeat)} accuses: ${cardEn(s)} · ${cardEn(w)} · ${cardEn(l)}`;
-    this.pushLog(accuseMsg, accuseMsg);
 
     const isCorrect =
       s === this.solution.s && w === this.solution.w && l === this.solution.l;
@@ -1342,24 +1407,25 @@ export class BoardStateManager {
       } else {
         msgEn = `${this.playerName(this.activeSeat)} is right and wins!`;
       }
-      this.finishGame(msgEn, msgEn);
+      this.finishGame(msgEn);
+      this.notify();
       return true;
     }
 
+    this.failedAccusations.push([s, w, l]);
+    const accused = `${this.playerName(this.activeSeat)} accused ${cardEn(s)} · ${cardEn(w)} · ${cardEn(l)}. Wrong!`;
+
     if (this.rolesOn && role === 'detective' && !this.usedBySeat[this.activeSeat].retry) {
       this.usedBySeat[this.activeSeat].retry = true;
-      const retryMsg = `Wrong! Detective ${this.playerName(this.activeSeat)} survives (free retry used).`;
-      this.pushLog(retryMsg, retryMsg);
-      this.lastClueMessage = retryMsg;
+      this.clearedSeats.add(this.activeSeat);
+      this.lastClueMessage = `${accused} As the Detective, they stay in (one free miss).`;
       this.advanceTurnInternal();
       this.notify();
       return false;
     }
 
     this.eliminatedSeats.push(this.activeSeat);
-    const elimMsg = `Wrong! ${this.playerName(this.activeSeat)} is eliminated (still shows cards when asked).`;
-    this.pushLog(elimMsg, elimMsg);
-    this.lastClueMessage = `Wrong accusation! ${this.playerName(this.activeSeat)} is eliminated.`;
+    this.lastClueMessage = `${accused} They are out, but still answer suggestions.`;
 
     if (this.checkEndCondition()) {
       this.notify();
@@ -1396,19 +1462,18 @@ export class BoardStateManager {
         return false;
       }
       usage.lastRound = this.round;
-      const catL = CATEGORY_LABELS[cat];
-      const detMsg = `${this.playerName(this.activeSeat)} (${MANOR_ROLES.detective.en}) makes ${this.playerName(targetSeat)} show 1 ${catL.en} card.`;
-      this.pushLog(detMsg, detMsg);
+      this.clearedSeats.add(this.activeSeat);
+      const asksLocal = this.activeSeat === this.localSeat;
 
       const matchKeys = this.cards
         .filter((c) => !c.isSecretTarget && c.ownerSeat === targetSeat && c.category === cat)
         .map((c) => c.cardKey);
 
       if (matchKeys.length === 0) {
-        this.notesBySeat[this.activeSeat].push(
-          `${this.playerName(targetSeat)} holds no ${cat} cards.`
-        );
-        this.lastClueMessage = `Detective checked ${this.playerName(targetSeat)}: 0 ${cat} cards.`;
+        this.recordCount(this.activeSeat, targetSeat, cat, 0);
+        this.lastClueMessage = asksLocal
+          ? `${this.playerName(targetSeat)} holds no ${cat} cards.`
+          : `${this.playerName(this.activeSeat)} (Detective) questioned ${this.playerName(targetSeat)} about ${cat} cards.`;
         this.notify();
         return true;
       }
@@ -1423,7 +1488,7 @@ export class BoardStateManager {
         matchCardKeys: matchKeys,
         canLie: false,
       };
-      this.lastClueMessage = `Detective demands ${this.playerName(targetSeat)} reveal a ${cat} card.`;
+      this.lastClueMessage = `${this.playerName(this.activeSeat)} (Detective) questioned ${this.playerName(targetSeat)} about ${cat} cards.`;
       this.notify();
       return true;
     }
@@ -1445,21 +1510,19 @@ export class BoardStateManager {
         return false;
       }
       usage.power = true;
-      const arrestMsg = `${this.playerName(this.activeSeat)} (Inspector) arrests ${this.playerName(targetSeat)}!`;
-      this.pushLog(arrestMsg, arrestMsg);
 
       if (this.rolesBySeat[targetSeat] === 'accomplice') {
         const msgEn =
           this.mode === 'team'
             ? `${this.playerName(targetSeat)} is the Accomplice! Inspector ${this.playerName(this.activeSeat)} made the arrest and the Good team wins!`
             : `${this.playerName(targetSeat)} is the Accomplice! Inspector ${this.playerName(this.activeSeat)} wins alone!`;
-        this.finishGame(msgEn, msgEn);
+        this.finishGame(msgEn);
+        this.notify();
         return true;
       }
 
+      this.clearedSeats.add(targetSeat).add(this.activeSeat);
       this.eliminatedSeats.push(this.activeSeat);
-      const wrongArrestMsg = `${this.playerName(targetSeat)} is innocent! Inspector ${this.playerName(this.activeSeat)} arrested the wrong person and is out.`;
-      this.pushLog(wrongArrestMsg, wrongArrestMsg);
       this.lastClueMessage = `${this.playerName(targetSeat)} is innocent! Inspector ${this.playerName(this.activeSeat)} is eliminated.`;
       if (this.checkEndCondition()) {
         this.notify();
@@ -1481,16 +1544,15 @@ export class BoardStateManager {
         return false;
       }
       usage.power = true;
-      const catL = CATEGORY_LABELS[cat];
       const count = this.cards.filter(
         (c) => !c.isSecretTarget && c.ownerSeat === targetSeat && c.category === cat
       ).length;
-      this.notesBySeat[this.activeSeat].push(
-        `${this.playerName(targetSeat)} holds ${count} ${cat} card(s).`
-      );
-      const repMsg = `${this.playerName(this.activeSeat)} (Reporter) asks ${this.playerName(targetSeat)} about ${catL.en} cards.`;
-      this.pushLog(repMsg, repMsg);
-      this.lastClueMessage = `Reporter learned ${this.playerName(targetSeat)} has ${count} ${cat} card(s).`;
+      this.recordCount(this.activeSeat, targetSeat, cat, count);
+      this.clearedSeats.add(this.activeSeat);
+      this.lastClueMessage =
+        this.activeSeat === this.localSeat
+          ? `${this.playerName(targetSeat)} holds ${count} ${cat} ${count === 1 ? 'card' : 'cards'}.`
+          : `${this.playerName(this.activeSeat)} (Reporter) asked ${this.playerName(targetSeat)} about ${cat} cards.`;
       this.notify();
       return true;
     }
@@ -1498,14 +1560,17 @@ export class BoardStateManager {
     if (role === 'innocent') {
       usage.power = true;
       this.maxSuggestsThisTurn += 1;
-      const innMsg = `${this.playerName(this.activeSeat)} (Bystander) may make a second suggestion this turn.`;
-      this.pushLog(innMsg, innMsg);
-      this.lastClueMessage = `${this.playerName(this.activeSeat)} gained +1 Suggest this turn!`;
+      this.clearedSeats.add(this.activeSeat);
+      this.lastClueMessage = `${this.playerName(this.activeSeat)} (Bystander) may suggest twice this turn.`;
       this.notify();
       return true;
     }
 
     return false;
+  }
+
+  private recordCount(viewer: number, seat: number, cat: CardCategory, count: number): void {
+    (this.countsBySeat[viewer] ??= []).push({ seat, cat, count });
   }
 
   private checkEndCondition(): boolean {
@@ -1518,30 +1583,30 @@ export class BoardStateManager {
       const badAlive = alive.filter((s) => TEAM_BY_ROLE[this.rolesBySeat[s]] === 'bad');
       if (goodAlive.length === 0) {
         const msg = 'All Good players are out. The Accomplice wins!';
-        this.finishGame(msg, msg);
+        this.finishGame(msg);
         return true;
       }
       if (badAlive.length === 0) {
         const msg = 'The Accomplice is out. The Good team wins!';
-        this.finishGame(msg, msg);
+        this.finishGame(msg);
         return true;
       }
     } else {
       if (alive.length === 1) {
         const msg = `${this.playerName(alive[0])} is the last one standing and wins!`;
-        this.finishGame(msg, msg);
+        this.finishGame(msg);
         return true;
       }
       if (alive.length === 0) {
         const msg = 'Everyone is out. Nobody wins.';
-        this.finishGame(msg, msg);
+        this.finishGame(msg);
         return true;
       }
     }
     return false;
   }
 
-  private finishGame(msgVi: string, msgEn: string): void {
+  private finishGame(msgEn: string): void {
     this.clearAiTimer();
     this.clearTurnTimer();
     this.gameStatus = 'won';
@@ -1555,7 +1620,6 @@ export class BoardStateManager {
         card.faceUp = true;
       }
     }
-    this.pushLog(`🏁 ${msgVi}`, `🏁 ${msgEn}`);
   }
 
   private advanceTurnInternal(): void {
@@ -1582,10 +1646,10 @@ export class BoardStateManager {
       if (this.round > this.maxRounds) {
         if (this.rolesOn && this.mode === 'team') {
           const msg = `${this.maxRounds} rounds passed with no correct accusation. The Accomplice wins!`;
-          this.finishGame(msg, msg);
+          this.finishGame(msg);
         } else {
           const msg = `${this.maxRounds} rounds passed. Nobody wins.`;
-          this.finishGame(msg, msg);
+          this.finishGame(msg);
         }
       }
     }

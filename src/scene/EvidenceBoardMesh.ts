@@ -1,10 +1,13 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { buildEvidenceView, getActionBlock } from '../game/evidence';
 import {
+  MANOR_CARD_BY_KEY,
   MANOR_LOCATIONS,
   MANOR_SUSPECTS,
   MANOR_WEAPONS,
+  SEAT_COLORS,
   type BoardStateSnapshot,
-  type CardCategory,
   type ManorCardDef,
 } from '../types';
 
@@ -19,7 +22,22 @@ interface EvidenceTileVisual {
   texture: THREE.CanvasTexture;
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
+  headerColor: string;
+  catLabel: string;
   selected: boolean;
+  ruledOut: boolean;
+}
+
+/** Stamp shown on a tile whose status the player knows for certain. */
+interface TileStamp {
+  text: string;
+  color: string;
+  ruledOut: boolean;
+}
+
+interface PadStyle {
+  label: string;
+  bg: string;
 }
 
 interface EvidencePadVisual {
@@ -28,6 +46,10 @@ interface EvidencePadVisual {
   hitMesh: THREE.Mesh;
   faceMat: THREE.MeshStandardMaterial;
   borderMat: THREE.MeshStandardMaterial;
+  texture: THREE.CanvasTexture;
+  ctx: CanvasRenderingContext2D;
+  style: PadStyle;
+  reason: string | null;
   enabled: boolean;
 }
 
@@ -38,9 +60,10 @@ export class EvidenceBoardMesh {
   private readonly tiles = new Map<string, EvidenceTileVisual>();
   private readonly pads = new Map<EvidenceBoardAction, EvidencePadVisual>();
 
-  private tilesSynced = false;
-  private knownSignature = '';
-  private knownKeys = new Set<string>();
+  private tileSignature: string | null = null;
+  private theorySignature: string | null = null;
+  private theoryCtx!: CanvasRenderingContext2D;
+  private theoryTexture!: THREE.CanvasTexture;
   private hoveredTileKey: string | null = null;
   private hoveredActionKey: EvidenceBoardAction | null = null;
 
@@ -138,6 +161,30 @@ export class EvidenceBoardMesh {
     this.group.add(boardSpot);
 
     this.buildTilesAndPads();
+
+    // Load ornate Victorian board_parlor.glb frame & twin brass gallery lamps
+    const loader = new GLTFLoader();
+    loader.load(
+      '/models/board_parlor.glb',
+      (gltf) => {
+        const model = gltf.scene;
+        model.scale.set(1.12, 1.0, 1.0);
+        model.position.set(0, 0, 0.02);
+        model.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) {
+            obj.castShadow = true;
+            obj.receiveShadow = true;
+          }
+        });
+        this.group.add(model);
+        frame.visible = false;
+        lampBar.visible = false;
+      },
+      undefined,
+      () => {
+        // Fallback procedural frame stays visible
+      }
+    );
   }
 
   private trackGeo<T extends THREE.BufferGeometry>(geo: T): T {
@@ -185,7 +232,7 @@ export class EvidenceBoardMesh {
     }> = [
       {
         items: MANOR_SUSPECTS,
-        y: 0.86,
+        y: 0.89,
         w: 0.68,
         h: 0.49,
         gap: 0.08,
@@ -194,7 +241,7 @@ export class EvidenceBoardMesh {
       },
       {
         items: MANOR_WEAPONS,
-        y: 0.28,
+        y: 0.32,
         w: 0.68,
         h: 0.49,
         gap: 0.08,
@@ -203,7 +250,7 @@ export class EvidenceBoardMesh {
       },
       {
         items: MANOR_LOCATIONS,
-        y: -0.3,
+        y: -0.24,
         w: 0.49,
         h: 0.47,
         gap: 0.05,
@@ -287,12 +334,17 @@ export class EvidenceBoardMesh {
           texture,
           canvas,
           ctx,
+          headerColor: row.headerColor,
+          catLabel: row.catLabel,
           selected: false,
+          ruledOut: false,
         };
-        this.drawTileTexture(visual, row.headerColor, row.catLabel);
+        this.drawTileTexture(visual, null);
         this.tiles.set(def.id, visual);
       });
     }
+
+    this.buildTheoryStrip();
 
     // Bottom action pads: SUGGEST | ACCUSE! | BACK TO TABLE
     const actions: Array<{
@@ -308,29 +360,18 @@ export class EvidenceBoardMesh {
     ];
 
     const padW = 1.26;
-    const padH = 0.38;
+    const padH = 0.32;
     const padGeo = this.trackGeo(new THREE.PlaneGeometry(padW, padH));
     const padBorderGeo = this.createBorderGeometry(padW + 0.05, padH + 0.05, 0.03);
 
     for (const cfg of actions) {
       const padGroup = new THREE.Group();
-      padGroup.position.set(cfg.x, -0.96, 0.15);
+      padGroup.position.set(cfg.x, -0.995, 0.15);
 
       const canvas = document.createElement('canvas');
-      canvas.width = 420;
+      canvas.width = 504;
       canvas.height = 128;
       const ctx = canvas.getContext('2d')!;
-      ctx.fillStyle = cfg.bg;
-      ctx.fillRect(0, 0, 420, 128);
-      ctx.strokeStyle = '#E3B94E';
-      ctx.lineWidth = 6;
-      ctx.strokeRect(4, 4, 412, 120);
-      ctx.fillStyle = '#F5ECD7';
-      ctx.font = 'bold 38px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(cfg.label, 210, 66);
-
       const tex = new THREE.CanvasTexture(canvas);
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.minFilter = THREE.LinearFilter;
@@ -343,8 +384,6 @@ export class EvidenceBoardMesh {
           metalness: 0.1,
           emissive: cfg.accent,
           emissiveIntensity: 0.15,
-          transparent: true,
-          opacity: 1,
         })
       );
       const faceMesh = new THREE.Mesh(padGeo, faceMat);
@@ -367,117 +406,206 @@ export class EvidenceBoardMesh {
 
       this.group.add(padGroup);
 
-      this.pads.set(cfg.action, {
+      const pad: EvidencePadVisual = {
         action: cfg.action,
         group: padGroup,
         hitMesh: faceMesh,
         faceMat,
         borderMat,
+        texture: tex,
+        ctx,
+        style: { label: cfg.label, bg: cfg.bg },
+        reason: null,
         enabled: true,
-      });
+      };
+      this.drawPad(pad);
+      this.pads.set(cfg.action, pad);
     }
   }
 
-  private drawTileTexture(
-    visual: EvidenceTileVisual,
-    headerColor: string,
-    catLabel: string,
-    isKnown = false
-  ): void {
+  /** "Your theory": three slots that fill in as the player picks tiles. */
+  private buildTheoryStrip(): void {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1680;
+    canvas.height = 108;
+    this.theoryCtx = canvas.getContext('2d')!;
+    this.theoryTexture = new THREE.CanvasTexture(canvas);
+    this.theoryTexture.colorSpace = THREE.SRGBColorSpace;
+    this.theoryTexture.minFilter = THREE.LinearFilter;
+    const mat = this.trackMat(
+      new THREE.MeshBasicMaterial({ map: this.theoryTexture, color: 0xd8d0c0, fog: false })
+    );
+    const strip = new THREE.Mesh(this.trackGeo(new THREE.PlaneGeometry(4.2, 0.27)), mat);
+    strip.position.set(0, -0.655, 0.15);
+    this.group.add(strip);
+  }
+
+  private drawTheory(keys: ReadonlyArray<string | null>): void {
+    const ctx = this.theoryCtx;
+    ctx.fillStyle = '#1b130d';
+    ctx.fillRect(0, 0, 1680, 108);
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#F5ECD7';
+    ctx.font = 'bold 36px Georgia, serif';
+    ctx.fillText('Your theory', 24, 56);
+
+    const slots = [
+      { empty: 'Suspect?', color: '#A3212B' },
+      { empty: 'Weapon?', color: '#8f6a1f' },
+      { empty: 'Location?', color: '#1F6E5C' },
+    ];
+    const slotW = 460;
+    slots.forEach((slot, i) => {
+      const x = 260 + i * (slotW + 14);
+      const key = keys[i];
+      const label = key ? (MANOR_CARD_BY_KEY[key]?.label ?? key) : null;
+      if (label) {
+        ctx.fillStyle = '#FBF4E4';
+        ctx.fillRect(x, 12, slotW, 84);
+        ctx.fillStyle = slot.color;
+        ctx.fillRect(x, 12, 14, 84);
+      } else {
+        ctx.strokeStyle = '#8a7a63';
+        ctx.lineWidth = 3;
+        ctx.setLineDash([12, 9]);
+        ctx.strokeRect(x + 2, 14, slotW - 4, 80);
+        ctx.setLineDash([]);
+      }
+      ctx.textAlign = 'center';
+      ctx.fillStyle = label ? '#1B1A2E' : '#b8a88d';
+      ctx.font = `${label ? 'bold' : '500'} 36px sans-serif`;
+      ctx.fillText(label ?? slot.empty, x + slotW / 2 + (label ? 7 : 0), 56, slotW - 40);
+    });
+    this.theoryTexture.needsUpdate = true;
+  }
+
+  /** Blocked pads say why instead of only fading. */
+  private drawPad(pad: EvidencePadVisual): void {
+    const { ctx, style, reason } = pad;
+    const w = ctx.canvas.width;
+    const h = ctx.canvas.height;
+    ctx.fillStyle = reason ? '#26262b' : style.bg;
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = reason ? '#55555e' : '#E3B94E';
+    ctx.lineWidth = 6;
+    ctx.strokeRect(4, 4, w - 8, h - 8);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = reason ? '#a3a3ad' : '#F5ECD7';
+    ctx.font = `bold ${reason ? 32 : 42}px sans-serif`;
+    ctx.fillText(style.label, w / 2, reason ? 40 : 66);
+    if (reason) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '600 31px sans-serif';
+      ctx.fillText(reason, w / 2, 86, w - 32);
+    }
+    pad.texture.needsUpdate = true;
+  }
+
+  private drawTileTexture(visual: EvidenceTileVisual, stamp: TileStamp | null): void {
     const { ctx, canvas, def } = visual;
     const w = canvas.width;
     const h = canvas.height;
+    const out = Boolean(stamp?.ruledOut);
 
-    ctx.fillStyle = isKnown ? '#E5DEC9' : '#FBF4E4';
+    ctx.fillStyle = out ? '#5a5347' : '#FBF4E4';
     ctx.fillRect(0, 0, w, h);
 
-    ctx.fillStyle = headerColor;
+    ctx.fillStyle = visual.headerColor;
     ctx.fillRect(0, 0, w, 58);
+    if (out) {
+      ctx.fillStyle = 'rgba(20, 16, 12, 0.6)';
+      ctx.fillRect(0, 0, w, 58);
+    }
 
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = out ? '#a89f8d' : '#FFFFFF';
     ctx.font = 'bold 24px sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(catLabel, w / 2, 30);
+    ctx.fillText(visual.catLabel, w / 2, 30);
 
-    const label = def.label;
-
-    ctx.fillStyle = isKnown ? '#475569' : '#1B1A2E';
+    // Leave room for the stamp under the name
+    const midY = stamp ? 116 : 146;
+    ctx.fillStyle = out ? '#efe6d2' : '#1B1A2E';
     ctx.font = 'bold 34px sans-serif';
-    const words = label.split(' ');
-    if (words.length >= 2 && label.length > 11) {
+    const words = def.label.split(' ');
+    if (words.length >= 2 && def.label.length > 11) {
       const mid = Math.ceil(words.length / 2);
-      ctx.fillText(words.slice(0, mid).join(' '), w / 2, 118, w - 24);
-      ctx.fillText(words.slice(mid).join(' '), w / 2, 162, w - 24);
+      ctx.fillText(words.slice(0, mid).join(' '), w / 2, midY - 20, w - 24);
+      ctx.fillText(words.slice(mid).join(' '), w / 2, midY + 20, w - 24);
     } else {
-      ctx.fillText(label, w / 2, 140, w - 24);
+      ctx.fillText(def.label, w / 2, midY, w - 24);
     }
 
-    if (isKnown) {
-      ctx.fillStyle = '#15803d';
-      ctx.fillRect(w - 118, h - 38, 110, 30);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 18px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('✓ KNOWN', w - 63, h - 22);
+    if (stamp) {
+      ctx.fillStyle = stamp.color;
+      ctx.fillRect(16, h - 72, w - 32, 56);
+      ctx.fillStyle = '#14110d';
+      ctx.font = 'bold 34px sans-serif';
+      ctx.fillText(stamp.text, w / 2, h - 43, w - 52);
     }
 
     visual.texture.needsUpdate = true;
   }
 
   public sync(snapshot: BoardStateSnapshot): void {
-    const localSeat = snapshot.localSeat;
-    const nextKnown = new Set<string>();
-    for (const c of snapshot.cards) {
-      if (c.ownerSeat === localSeat && c.zone === 'hand') {
-        nextKnown.add(c.cardKey);
-      }
-    }
-    for (const rec of snapshot.seenBySeat[localSeat] ?? []) {
-      nextKnown.add(rec.cardKey);
-    }
-    for (const key of snapshot.secretsBySeat[localSeat] ?? []) {
-      nextKnown.add(key);
-    }
-    const nextSig = Array.from(nextKnown).sort().join(',');
-
-    if (!this.tilesSynced || nextSig !== this.knownSignature) {
-      this.tilesSynced = true;
-      this.knownKeys = nextKnown;
-      this.knownSignature = nextSig;
-      const catMeta: Record<CardCategory, { color: string; label: string }> = {
-        suspect: { color: '#A3212B', label: 'SUSPECT' },
-        weapon: { color: '#8f6a1f', label: 'WEAPON' },
-        location: { color: '#1F6E5C', label: 'LOCATION' },
-      };
-      for (const tile of this.tiles.values()) {
-        const meta = catMeta[tile.def.category];
-        this.drawTileTexture(tile, meta.color, meta.label, this.knownKeys.has(tile.def.id));
+    const view = buildEvidenceView(snapshot);
+    const stamps = new Map<string, TileStamp | null>();
+    for (const key of this.tiles.keys()) {
+      const owner = view.ownerOf(key);
+      if (view.isSolution(key)) {
+        stamps.set(key, { text: '★ Case file', color: '#fbbf24', ruledOut: false });
+      } else if (owner !== null) {
+        const name =
+          owner === snapshot.localSeat
+            ? 'You'
+            : (snapshot.playerNames[owner] ?? `P${owner + 1}`);
+        stamps.set(key, {
+          text: name,
+          color: SEAT_COLORS[owner % SEAT_COLORS.length],
+          ruledOut: true,
+        });
+      } else if (view.isRuledOut(key)) {
+        stamps.set(key, { text: 'Not it', color: '#a89f8d', ruledOut: true });
+      } else {
+        stamps.set(key, null);
       }
     }
 
-    const sel = snapshot.selectedHypothesis ?? { s: null, w: null, l: null };
+    const tileSignature = JSON.stringify([...stamps]);
+    if (tileSignature !== this.tileSignature) {
+      this.tileSignature = tileSignature;
+      for (const [key, tile] of this.tiles) {
+        const stamp = stamps.get(key) ?? null;
+        tile.ruledOut = Boolean(stamp?.ruledOut);
+        this.drawTileTexture(tile, stamp);
+      }
+    }
+
+    const sel = snapshot.selectedHypothesis;
     for (const tile of this.tiles.values()) {
       tile.selected =
         tile.def.id === sel.s || tile.def.id === sel.w || tile.def.id === sel.l;
     }
 
-    const canAct =
-      snapshot.phase === 'play' &&
-      snapshot.gameStatus === 'playing' &&
-      snapshot.activeSeat === snapshot.localSeat &&
-      !snapshot.pending;
-    const hasCombo = Boolean(sel.s && sel.w && sel.l);
-    const suggestsLeft = snapshot.suggestsThisTurn < snapshot.maxSuggestsThisTurn;
+    const theory = [sel.s, sel.w, sel.l];
+    const theorySignature = theory.join(',');
+    if (theorySignature !== this.theorySignature) {
+      this.theorySignature = theorySignature;
+      this.drawTheory(theory);
+    }
 
-    const suggestPad = this.pads.get('suggest');
-    if (suggestPad) suggestPad.enabled = canAct && hasCombo && suggestsLeft;
-
-    const accusePad = this.pads.get('accuse');
-    if (accusePad) accusePad.enabled = canAct && hasCombo;
-
-    const backPad = this.pads.get('back');
-    if (backPad) backPad.enabled = true;
+    for (const action of ['suggest', 'accuse'] as const) {
+      const pad = this.pads.get(action);
+      if (!pad) continue;
+      const reason = getActionBlock(snapshot, action);
+      pad.enabled = reason === null;
+      if (reason !== pad.reason) {
+        pad.reason = reason;
+        this.drawPad(pad);
+      }
+    }
 
     this.refreshVisuals();
   }
@@ -511,7 +639,7 @@ export class EvidenceBoardMesh {
         tile.borderMat.color.setHex(0x334155);
         tile.borderMat.emissive.setHex(0x0f172a);
         tile.borderMat.emissiveIntensity = 0.15;
-        tile.faceMat.emissiveIntensity = 0.1;
+        tile.faceMat.emissiveIntensity = tile.ruledOut ? 0 : 0.1;
         tile.group.position.z = 0.14;
       }
     }
@@ -519,12 +647,10 @@ export class EvidenceBoardMesh {
     for (const [action, pad] of this.pads.entries()) {
       const isHovered = this.hoveredActionKey === action;
       if (!pad.enabled) {
-        pad.faceMat.opacity = 0.42;
-        pad.faceMat.emissiveIntensity = 0.05;
+        pad.faceMat.emissiveIntensity = 0;
         pad.borderMat.emissiveIntensity = 0.08;
         pad.group.position.z = 0.15;
       } else {
-        pad.faceMat.opacity = 1;
         pad.faceMat.emissiveIntensity = isHovered ? 0.45 : 0.2;
         pad.borderMat.emissiveIntensity = isHovered ? 1.1 : 0.45;
         pad.group.position.z = isHovered ? 0.185 : 0.15;
@@ -561,8 +687,9 @@ export class EvidenceBoardMesh {
       tile.texture.dispose();
     }
     for (const pad of this.pads.values()) {
-      pad.faceMat.map?.dispose();
+      pad.texture.dispose();
     }
+    this.theoryTexture.dispose();
     for (const geo of this.disposableGeometries) geo.dispose();
     for (const mat of this.disposableMaterials) mat.dispose();
   }

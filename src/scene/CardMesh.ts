@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { CardCategory, CardData } from '../types';
+import { CARD_STORIES } from '../game/stories';
 
 export const CARD_WIDTH = 1.05;
 export const CARD_THICKNESS = 0.036;
@@ -203,7 +204,10 @@ function getSharedCardBackTexture(): THREE.CanvasTexture {
 
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 4;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = true;
+  texture.anisotropy = 8;
   sharedCardBackTexture = texture;
   return texture;
 }
@@ -281,9 +285,37 @@ function getSharedSecretBackTexture(): THREE.CanvasTexture {
 
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 4;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = true;
+  texture.anisotropy = 8;
   sharedSecretBackTexture = texture;
   return texture;
+}
+
+/** Cards with a rendered picture (built by the scripts in /art). The rest use the drawn art below. */
+const RENDERED_ART: Record<string, string> = {
+  s0: '/cards/s0.webp',
+  s1: '/cards/s1.webp',
+  s2: '/cards/s2.webp',
+  s3: '/cards/s3.webp',
+  s4: '/cards/s4.webp',
+  s5: '/cards/s5.webp',
+};
+const renderedArtCache = new Map<string, Promise<HTMLImageElement>>();
+
+function loadRenderedArt(url: string): Promise<HTMLImageElement> {
+  let pending = renderedArtCache.get(url);
+  if (!pending) {
+    pending = new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error(`Could not load ${url}`));
+      img.src = url;
+    });
+    renderedArtCache.set(url, pending);
+  }
+  return pending;
 }
 
 function drawSuspectPortrait(
@@ -861,13 +893,16 @@ function createCardFrontTexture(card: CardData): THREE.CanvasTexture {
   }
   ctx.restore();
 
-  drawRoundedRectPath(ctx, artX, artY, artW, artH, 14);
-  ctx.strokeStyle = '#d4af37';
-  ctx.lineWidth = 4;
-  ctx.stroke();
+  const strokeArtFrame = (): void => {
+    drawRoundedRectPath(ctx, artX, artY, artW, artH, 14);
+    ctx.strokeStyle = '#d4af37';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+  };
+  strokeArtFrame();
 
   // Label Plate
-  drawRoundedRectPath(ctx, 44, 420, width - 88, 188, 14);
+  drawRoundedRectPath(ctx, 44, 412, width - 88, 230, 14);
   ctx.fillStyle = '#fbf7ed';
   ctx.fill();
   ctx.strokeStyle = accent;
@@ -875,15 +910,26 @@ function createCardFrontTexture(card: CardData): THREE.CanvasTexture {
   ctx.stroke();
 
   ctx.fillStyle = '#0f172a';
-  ctx.font = '800 42px Georgia, serif';
+  ctx.font = '800 36px Georgia, serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  const lines = wrapTextLines(ctx, card.label || 'Unknown', width - 124);
-  const lineHeight = 50;
-  const startY = 514 - ((lines.length - 1) * lineHeight) / 2;
-  lines.slice(0, 3).forEach((line, idx) => {
-    ctx.fillText(line, width / 2, startY + idx * lineHeight, width - 124);
-  });
+  ctx.fillText(card.label || 'Unknown', width / 2, 446, width - 116);
+
+  ctx.fillStyle = accent;
+  ctx.fillRect(width / 2 - 60, 473, 120, 3);
+
+  // Story
+  const story = CARD_STORIES[card.cardKey];
+  if (story) {
+    ctx.fillStyle = '#292118';
+    ctx.font = '600 26px Georgia, serif';
+    const lines = wrapTextLines(ctx, story, width - 124);
+    const lineHeight = 31;
+    const startY = 558 - ((lines.length - 1) * lineHeight) / 2;
+    lines.forEach((line, idx) => {
+      ctx.fillText(line, width / 2, startY + idx * lineHeight, width - 116);
+    });
+  }
 
   // Footer
   ctx.fillStyle = '#475569';
@@ -891,12 +937,30 @@ function createCardFrontTexture(card: CardData): THREE.CanvasTexture {
   ctx.fillText(
     card.isSecretTarget ? 'CONFIDENTIAL SOLUTION CARD' : 'MANOR MYSTERY EVIDENCE',
     width / 2,
-    648
+    670
   );
 
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 4;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = true;
+  texture.anisotropy = 8;
+
+  const artUrl = RENDERED_ART[card.cardKey];
+  if (artUrl) {
+    loadRenderedArt(artUrl)
+      .then((img) => {
+        ctx.save();
+        drawRoundedRectPath(ctx, artX, artY, artW, artH, 14);
+        ctx.clip();
+        ctx.drawImage(img, artX, artY, artW, artH);
+        ctx.restore();
+        strokeArtFrame();
+        texture.needsUpdate = true;
+      })
+      .catch((err) => console.warn(err)); // the drawn portrait stays
+  }
   return texture;
 }
 
@@ -1038,6 +1102,11 @@ export class CardMesh {
       card.color,
       card.isSecretTarget ? '1' : '0',
     ].join('|');
+  }
+
+  /** The drawn card front, for showing a large copy in the HUD. */
+  public getFaceCanvas(): HTMLCanvasElement {
+    return this.frontTexture.image as HTMLCanvasElement;
   }
 
   public updateCardData(card: CardData, faceUpOverride?: boolean): void {

@@ -1,6 +1,8 @@
 import {
   MANOR_CARD_BY_KEY,
   MANOR_ROLES,
+  INVESTIGATORS,
+  SEAT_COLORS,
   type BoardStateSnapshot,
   type CameraPreset,
   type CardCategory,
@@ -9,6 +11,7 @@ import {
   type LangMode,
   type ManorCardDef,
 } from '../types';
+import { CASE_INTRO } from '../game/stories';
 
 export interface HudCallbacks {
   onCreateRoom: (hostName: string) => void;
@@ -24,7 +27,6 @@ export interface HudCallbacks {
   onBackToLobby: () => void;
   onLeave: () => void;
   onSetLang: (lang: LangMode) => void;
-  onCycleNote: (cardKey: string) => void;
   onToggleNotebook?: () => void;
   onTogglePov?: () => void;
   onSuggest: (s: string, w: string, l: string) => void;
@@ -43,15 +45,6 @@ export interface HudCallbacks {
   onToggleMute?: () => boolean;
   onCancelGunAim?: () => void;
 }
-
-const SEAT_AVATAR_COLORS = [
-  '#e3b94e',
-  '#58d6a0',
-  '#60a5fa',
-  '#f472b6',
-  '#a78bfa',
-  '#fb7185',
-];
 
 export class HudOverlay {
   private readonly root: HTMLDivElement;
@@ -81,10 +74,15 @@ export class HudOverlay {
 
   // Play View (Minimal HUD for 3D Board Command Tray + 3D Q-Notebook)
   private readonly playViewEl: HTMLDivElement;
-  private readonly pstripEl: HTMLDivElement;
   private readonly turnlineEl: HTMLDivElement;
-  private readonly lastevEl: HTMLDivElement;
+  private readonly cardPreviewEl: HTMLDivElement;
   private readonly chainEl: HTMLDivElement;
+  private readonly historyEl: HTMLElement;
+  private readonly historyBtn: HTMLButtonElement;
+  private readonly historyListEl: HTMLOListElement;
+  /** Remembered per view: the list would cover tiles on the Evidence Board, so it starts closed there. */
+  private readonly historyOpen = { table: false, board: false };
+  private historySignature = '';
 
   private readonly disproveFloatEl: HTMLDivElement;
   private readonly disproveTitleEl: HTMLDivElement;
@@ -156,6 +154,10 @@ export class HudOverlay {
     const menuHeading = document.createElement('h3');
     menuHeading.textContent = 'Join the Game';
 
+    const caseIntro = document.createElement('p');
+    caseIntro.className = 'case-intro';
+    caseIntro.textContent = CASE_INTRO;
+
     const nameLab = document.createElement('div');
     nameLab.className = 'lab';
     nameLab.textContent = 'YOUR NAME';
@@ -163,7 +165,7 @@ export class HudOverlay {
     this.menuNameInput = document.createElement('input');
     this.menuNameInput.type = 'text';
     this.menuNameInput.placeholder = 'Detective Name';
-    this.menuNameInput.value = 'Detective 1';
+    this.menuNameInput.value = 'Detective';
     this.menuNameInput.dataset.field = 'player-name';
 
     const createBtn = document.createElement('button');
@@ -172,7 +174,7 @@ export class HudOverlay {
     createBtn.dataset.action = 'create-room';
     createBtn.textContent = 'Create New Room';
     createBtn.addEventListener('click', () => {
-      this.callbacks.onCreateRoom(this.menuNameInput.value.trim() || 'Detective 1');
+      this.callbacks.onCreateRoom(this.menuNameInput.value.trim() || 'Detective');
     });
 
     const orLab = document.createElement('div');
@@ -203,7 +205,7 @@ export class HudOverlay {
     });
 
     joinRow.append(this.menuCodeInput, joinBtn);
-    menuPanel.append(menuHeading, nameLab, this.menuNameInput, createBtn, orLab, joinRow);
+    menuPanel.append(caseIntro, menuHeading, nameLab, this.menuNameInput, createBtn, orLab, joinRow);
     this.menuViewEl.appendChild(menuPanel);
 
     // 3. Lobby View
@@ -240,7 +242,7 @@ export class HudOverlay {
     this.lobbyAddBtn.dataset.action = 'add-player';
     this.lobbyAddBtn.addEventListener('click', () => {
       const name = this.lobbyAddInput.value.trim();
-      this.callbacks.onAddPlayer(name || `Detective ${Date.now() % 100}`);
+      this.callbacks.onAddPlayer(name);
       this.lobbyAddInput.value = '';
     });
     addPlayerRow.append(this.lobbyAddInput, this.lobbyAddBtn);
@@ -322,19 +324,17 @@ export class HudOverlay {
     const topHudGroup = document.createElement('div');
     topHudGroup.className = 'hud-play-top';
 
-    this.pstripEl = document.createElement('div');
-    this.pstripEl.className = 'pstrip';
+    this.cardPreviewEl = document.createElement('div');
+    this.cardPreviewEl.className = 'card-preview is-hidden';
+    this.root.appendChild(this.cardPreviewEl);
 
     this.turnlineEl = document.createElement('div');
     this.turnlineEl.className = 'turnline';
 
-    this.lastevEl = document.createElement('div');
-    this.lastevEl.className = 'lastev';
-
     this.chainEl = document.createElement('div');
     this.chainEl.className = 'chain is-hidden';
 
-    topHudGroup.append(this.pstripEl, this.turnlineEl, this.lastevEl, this.chainEl);
+    topHudGroup.append(this.turnlineEl, this.chainEl);
 
     // Centered Disprove / Win floats
     const centerFloats = document.createElement('div');
@@ -378,7 +378,20 @@ export class HudOverlay {
       this.callbacks.onUsePower();
     });
 
-    this.playViewEl.append(topHudGroup, centerFloats, this.extraSuggestBtn);
+    // Suggestion history: who asked what, who had none, who answered
+    this.historyEl = document.createElement('section');
+    this.historyEl.className = 'hist';
+    this.historyEl.setAttribute('aria-label', 'Suggestion history');
+    this.historyBtn = document.createElement('button');
+    this.historyBtn.type = 'button';
+    this.historyBtn.className = 'pill hist-toggle';
+    this.historyBtn.dataset.action = 'toggle-history';
+    this.historyBtn.addEventListener('click', () => this.toggleHistory());
+    this.historyListEl = document.createElement('ol');
+    this.historyListEl.className = 'hist-list';
+    this.historyEl.append(this.historyBtn, this.historyListEl);
+
+    this.playViewEl.append(topHudGroup, centerFloats, this.extraSuggestBtn, this.historyEl);
 
     // 5. Modal & Toast
     this.modalEl = document.createElement('div');
@@ -398,13 +411,30 @@ export class HudOverlay {
     container.appendChild(this.root);
   }
 
+  public setCardPreview(face: HTMLCanvasElement | null): void {
+    this.cardPreviewEl.replaceChildren(...(face ? [face] : []));
+    this.cardPreviewEl.classList.toggle('is-hidden', !face);
+  }
+
   public update(snapshot: BoardStateSnapshot): void {
     this.latestSnapshot = snapshot;
 
     const isModalPhase = snapshot.phase !== 'play';
+    const isPlaying = snapshot.phase === 'play';
+    const isDanger =
+      isPlaying &&
+      snapshot.gameStatus === 'playing' &&
+      (snapshot.gunAiming ||
+        snapshot.turnTimeLeft <= 8 ||
+        (snapshot.misfiresBySeat?.[snapshot.localSeat] ?? 0) > 0);
     this.root.classList.toggle('is-modal-phase', isModalPhase);
-    this.root.classList.toggle('is-board-pov', snapshot.phase === 'play' && snapshot.povMode === 'board');
-    this.root.classList.toggle('is-notebook-open', snapshot.phase === 'play' && Boolean(snapshot.notebookOpen));
+    if (!isPlaying || snapshot.povMode === 'board' || snapshot.notebookOpen) {
+      this.setCardPreview(null);
+    }
+    this.root.classList.toggle('is-board-pov', isPlaying && snapshot.povMode === 'board');
+    this.root.classList.toggle('is-notebook-open', isPlaying && Boolean(snapshot.notebookOpen));
+    this.root.classList.toggle('is-aiming', isPlaying && Boolean(snapshot.gunAiming));
+    this.root.classList.toggle('is-danger', isDanger);
     this.menuViewEl.classList.toggle('is-hidden', snapshot.phase !== 'menu');
     this.lobbyViewEl.classList.toggle('is-hidden', snapshot.phase !== 'lobby');
     this.playViewEl.classList.toggle('is-hidden', snapshot.phase !== 'play');
@@ -437,6 +467,73 @@ export class HudOverlay {
       this.showRulesModal();
     } else if (this.openModalKind === 'settings') {
       this.showSettingsModal();
+    }
+  }
+
+  public toggleHistory(): void {
+    const snap = this.latestSnapshot;
+    if (!snap || snap.phase !== 'play') return;
+    this.historyOpen[snap.povMode] = !this.historyOpen[snap.povMode];
+    this.renderHistory(snap);
+  }
+
+  private renderHistory(snapshot: BoardStateSnapshot): void {
+    const open = this.historyOpen[snapshot.povMode];
+    const signature = JSON.stringify([open, snapshot.history, snapshot.pending?.checkingSeat]);
+    if (signature === this.historySignature) return;
+    this.historySignature = signature;
+
+    const count = snapshot.history.length;
+    this.historyBtn.textContent = `History (${count}) ${open ? '▾' : '▸'}`;
+    this.historyBtn.title = 'Press H';
+    this.historyBtn.setAttribute('aria-expanded', String(open));
+    this.historyListEl.classList.toggle('is-hidden', !open);
+    if (!open) return;
+
+    const add = (parent: HTMLElement, tag: string, className: string, text = ''): HTMLElement => {
+      const el = document.createElement(tag);
+      el.className = className;
+      el.textContent = text;
+      parent.appendChild(el);
+      return el;
+    };
+    const nameOf = (seat: number): string =>
+      seat === snapshot.localSeat ? 'You' : (snapshot.playerNames[seat] ?? `P${seat + 1}`);
+    const addPlayer = (parent: HTMLElement, seat: number, className: string, suffix: string) => {
+      const el = add(parent, 'span', className);
+      add(el, 'i', 'hist-dot').style.background = SEAT_COLORS[seat % SEAT_COLORS.length];
+      el.append(`${nameOf(seat)}${suffix}`);
+    };
+
+    this.historyListEl.textContent = '';
+    if (count === 0) {
+      add(this.historyListEl, 'li', 'hist-empty', 'No suggestions yet.');
+      return;
+    }
+    for (const h of [...snapshot.history].reverse()) {
+      const row = add(this.historyListEl, 'li', 'hist-row');
+      const head = add(row, 'div', 'hist-head');
+      addPlayer(head, h.by, 'hist-by', ' suggested');
+      add(head, 'span', 'hist-round', `Round ${h.round}`);
+
+      const cards = add(row, 'div', 'hist-cards');
+      for (const key of [h.s, h.w, h.l]) {
+        const def = MANOR_CARD_BY_KEY[key];
+        add(cards, 'span', `hist-card is-${def.category}`, def.label);
+      }
+
+      const replies = add(row, 'div', 'hist-replies');
+      for (const seat of h.passed) addPlayer(replies, seat, 'hist-reply is-no', ' ✗');
+      if (h.answeredBy !== null) {
+        addPlayer(replies, h.answeredBy, 'hist-reply is-yes', ' ✓ showed a card');
+      } else if (h.done) {
+        add(replies, 'span', 'hist-reply is-none', 'Nobody could disprove it');
+      } else {
+        const asking = snapshot.pending?.checkingSeat ?? snapshot.pending?.disprover;
+        if (asking !== null && asking !== undefined) {
+          addPlayer(replies, asking, 'hist-reply is-asking', ' …');
+        }
+      }
     }
   }
 
@@ -527,7 +624,7 @@ export class HudOverlay {
 
       const subDiv = document.createElement('div');
       subDiv.className = 's';
-      subDiv.textContent = i === snapshot.hostSeat ? '★ Host (Human)' : 'AI Detective';
+      subDiv.textContent = i === snapshot.hostSeat ? '★ Host (Human)' : INVESTIGATORS.find((p) => p.name === snapshot.playerNames[i])?.job ?? 'AI player';
 
       card.append(nameDiv, subDiv);
 
@@ -556,63 +653,12 @@ export class HudOverlay {
     const lang = snapshot.lang;
     const localSeat = snapshot.localSeat;
 
-    // 1. Player Strip (.pstrip)
-    this.pstripEl.innerHTML = '';
-    for (let i = 0; i < snapshot.seatCount; i++) {
-      const pp = document.createElement('div');
-      pp.className = 'pp';
-      if (i === snapshot.activeSeat) pp.classList.add('turn');
-      if (snapshot.eliminatedSeats.includes(i)) pp.classList.add('elim');
-
-      const fr = document.createElement('div');
-      fr.className = 'fr';
-
-      const av = document.createElement('div');
-      av.className = 'hud-avatar';
-      av.style.background = SEAT_AVATAR_COLORS[i % SEAT_AVATAR_COLORS.length];
-      av.textContent = `P${i + 1}`;
-      fr.appendChild(av);
-
-      if (i === snapshot.activeSeat) {
-        const em = document.createElement('em');
-        em.textContent = 'TURN';
-        fr.appendChild(em);
-      }
-
-      const handCount = snapshot.cards.filter(
-        (c) => c.zone === 'hand' && c.ownerSeat === i,
-      ).length;
-      const u = document.createElement('u');
-      u.textContent = String(handCount);
-      fr.appendChild(u);
-
-      if (snapshot.eliminatedSeats.includes(i)) {
-        const x = document.createElement('div');
-        x.className = 'x';
-        x.textContent = '✗';
-        fr.appendChild(x);
-      } else if ((snapshot.misfiresBySeat?.[i] ?? 0) === 1) {
-        const warn = document.createElement('span');
-        warn.className = 'hud-misfire-badge';
-        warn.textContent = '⚠1';
-        fr.appendChild(warn);
-      }
-
-      const nm = document.createElement('div');
-      nm.className = 'n';
-      const base = snapshot.playerNames[i] ?? `P${i + 1}`;
-      nm.textContent = i === localSeat ? `${base} (You)` : base;
-
-      pp.append(fr, nm);
-      this.pstripEl.appendChild(pp);
-    }
-
-    // 2. Turnline + Timer + Last Event + Next-Step Guidance
+    // Whose turn it is, and the clock, are shown by the bells on the table.
+    // This line only says what you can do next.
     const pending = snapshot.pending;
     const isWon = snapshot.gameStatus === 'won';
     const isMyTurn = snapshot.activeSeat === localSeat;
     const canSuggestMore = snapshot.suggestsThisTurn < snapshot.maxSuggestsThisTurn;
-    const activeName = snapshot.playerNames[snapshot.activeSeat] ?? `P${snapshot.activeSeat + 1}`;
     this.turnlineEl.className = snapshot.gunAiming
       ? 'turnline me is-aiming'
       : isMyTurn
@@ -638,29 +684,35 @@ export class HudOverlay {
       turnText = 'Action Needed: Click a highlighted card in your hand to reveal!';
     } else if (isMyTurn && !pending) {
       if (snapshot.povMode === 'board') {
-        turnText = 'Evidence Board POV — Pick Suspect / Weapon / Location & click SUGGEST or ACCUSE! [B]';
+        turnText = 'Pick a suspect, weapon and location';
       } else if (canSuggestMore) {
-        turnText = 'Step 1: Click the Evidence Board (or press B) to Suggest/Accuse';
+        turnText = 'Click the Evidence Board (B) to Suggest or Accuse';
       } else {
-        turnText = 'Step 2: Click the 3D Bell on the table to End Turn';
+        turnText = 'Ring your bell on the table to end your turn';
       }
       if (canTargetPlayer && snapshot.povMode === 'table') {
-        turnText += ' • Click a player across the table to use your Role Power';
+        turnText += ' • Click a player to use your power';
       }
     } else {
-      turnText = `${activeName} is taking their turn…`;
+      turnText =
+        snapshot.povMode === 'board'
+          ? `${snapshot.playerNames[snapshot.activeSeat] ?? `P${snapshot.activeSeat + 1}`} is taking their turn…`
+          : '';
     }
 
+    this.turnlineEl.classList.toggle('is-hidden', turnText === '');
     this.turnlineEl.textContent = '';
     const turnSpan = document.createElement('span');
     turnSpan.textContent = turnText;
-    const timerBadge = document.createElement('span');
-    timerBadge.className = 'hud-timer-badge';
-    if (snapshot.turnTimeLeft <= 8) {
-      timerBadge.classList.add('is-low');
+    this.turnlineEl.append(turnSpan);
+    if (snapshot.povMode === 'board' && isMyTurn && !isWon) {
+      // The bells are out of view at the Evidence Board, so the clock comes along
+      const timerBadge = document.createElement('span');
+      timerBadge.className = 'hud-timer-badge';
+      if (snapshot.turnTimeLeft <= 8) timerBadge.classList.add('is-low');
+      timerBadge.textContent = `⏱ ${Math.max(0, Math.ceil(snapshot.turnTimeLeft))}s`;
+      this.turnlineEl.append(timerBadge);
     }
-    timerBadge.textContent = `⏱ ${Math.max(0, Math.ceil(snapshot.turnTimeLeft))}s`;
-    this.turnlineEl.append(turnSpan, timerBadge);
 
     if (snapshot.gunAiming && isMyTurn && !pending && !isWon) {
       const cancelAimBtn = document.createElement('button');
@@ -678,20 +730,22 @@ export class HudOverlay {
       this.turnlineEl.appendChild(cancelAimBtn);
     }
 
-    this.lastevEl.textContent = snapshot.lastClueMessage ?? 'Case opened. Pick cards on the 3D table.';
     if (snapshot.lastClueMessage && snapshot.lastClueMessage !== this.lastClueSeen) {
       this.lastClueSeen = snapshot.lastClueMessage;
       this.pushToast(snapshot.lastClueMessage);
     }
+
+    this.renderHistory(snapshot);
 
     // 3. No-Skip Clockwise Disprove Chain (.chain)
     if (pending) {
       this.chainEl.classList.remove('is-hidden');
       this.chainEl.innerHTML = '';
       const order: number[] = [];
-      for (let step = 1; step < snapshot.seatCount; step++) {
+      // A Detective question goes straight to one player; nobody else is asked
+      if (pending.kind === 'reveal' && pending.disprover !== null) order.push(pending.disprover);
+      for (let step = 1; pending.kind === 'suggest' && step < snapshot.seatCount; step++) {
         const s = (pending.suggester + step) % snapshot.seatCount;
-        if (snapshot.eliminatedSeats.includes(s)) continue;
         order.push(s);
         if (pending.disprover !== null && s === pending.disprover) break;
       }
@@ -712,7 +766,7 @@ export class HudOverlay {
 
         const av = document.createElement('div');
         av.className = 'av';
-        av.textContent = s === localSeat ? 'You' : `P${s + 1}`;
+        av.textContent = s === localSeat ? 'You' : (snapshot.playerNames[s] ?? `P${s + 1}`);
 
         const st = document.createElement('span');
         if (isDisprover) {
@@ -935,7 +989,9 @@ export class HudOverlay {
     body.style.margin = '10px 0 14px';
     body.innerHTML = `
       <p><b>Evidence Board:</b> Click a Suspect, Weapon, and Location on the back-wall Evidence Board (press <b>B</b>), then click <b>SUGGEST</b> or <b>ACCUSE!</b></p>
+      <p><b>Who is who:</b> The people at the table are investigators. The six suspects are only on the cards, so nobody at the table is the killer. But one player may be the Accomplice, who secretly protects the killer.</p>
       <p><b>Notebook:</b> Press <b>Q</b> (or open from <b>⚙ Settings</b>) to view your 3D Detective Notebook.</p>
+      <p><b>History:</b> Press <b>H</b> to see every suggestion: who asked, who had none (✗) and who showed a card (✓). The Accomplice can lie once, so one ✗ may be false.</p>
       <p><b>Accuse:</b> Declare the exact 3 cards. Right = win! Wrong = eliminated (Detective gets 1 free retry).</p>
     `;
 
@@ -1019,7 +1075,7 @@ export class HudOverlay {
     this.toastEl.appendChild(div);
     window.setTimeout(() => {
       div.remove();
-    }, 3400);
+    }, 5000);
   }
 
   private formatCardKey(key: string, lang: LangMode): string {

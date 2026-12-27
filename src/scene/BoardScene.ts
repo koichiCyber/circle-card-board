@@ -12,6 +12,7 @@ import { EvidenceBoardMesh, type EvidenceBoardAction } from './EvidenceBoardMesh
 import { LightingAndCamera, type PovCameraMode } from './LightingAndCamera';
 import { Notebook3DMesh } from './Notebook3DMesh';
 import { RoomAndPlayersMesh } from './RoomAndPlayersMesh';
+import { SeatBells } from './SeatBells';
 
 export class BoardScene {
   private readonly container: HTMLElement;
@@ -20,6 +21,7 @@ export class BoardScene {
   private readonly lightingAndCamera: LightingAndCamera;
   private readonly circleBoard: CircleBoardMesh;
   private readonly roomAndPlayers: RoomAndPlayersMesh;
+  private readonly seatBells = new SeatBells();
   private readonly evidenceBoard: EvidenceBoardMesh;
   private readonly notebook3D: Notebook3DMesh;
   private readonly cardGroup: THREE.Group;
@@ -34,7 +36,7 @@ export class BoardScene {
   private hypothesisPickCb: ((cat: CardCategory, cardKey: string) => void) | null = null;
   private boardActionCb: ((action: EvidenceBoardAction) => void) | null = null;
   private evidenceBoardClickCb: (() => void) | null = null;
-  private notebookCellClickCb: ((cardKey: string) => void) | null = null;
+  private notebookCellClickCb: ((cardKey: string, seat: number) => void) | null = null;
   private notebookOutsideClickCb: (() => void) | null = null;
   private turnBellClickCb: (() => void) | null = null;
   private rolePlaqueClickCb: (() => void) | null = null;
@@ -62,28 +64,23 @@ export class BoardScene {
     const height = container.clientHeight || window.innerHeight;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x040507);
-    this.scene.fog = new THREE.FogExp2(0x040507, 0.085);
+    this.scene.background = new THREE.Color(0x030407);
+    this.scene.fog = new THREE.FogExp2(0x030407, 0.095);
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: false,
+      antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(1);
-    this.renderer.setSize(
-      Math.max(1, Math.floor(width * 0.68)),
-      Math.max(1, Math.floor(height * 0.68)),
-      false
-    );
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(width, height, true);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 1.08;
 
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
-    this.renderer.domElement.style.imageRendering = 'pixelated';
     this.container.appendChild(this.renderer.domElement);
 
     this.lightingAndCamera = new LightingAndCamera(
@@ -95,6 +92,7 @@ export class BoardScene {
 
     this.circleBoard = new CircleBoardMesh();
     this.scene.add(this.circleBoard.group);
+    this.scene.add(this.seatBells.group);
 
     this.roomAndPlayers = new RoomAndPlayersMesh();
     this.roomAndPlayers.setPovMode(true);
@@ -135,11 +133,7 @@ export class BoardScene {
     if (width <= 0 || height <= 0) return;
 
     this.lightingAndCamera.resize(width, height);
-    this.renderer.setSize(
-      Math.max(1, Math.floor(width * 0.68)),
-      Math.max(1, Math.floor(height * 0.68)),
-      false
-    );
+    this.renderer.setSize(width, height, true);
   };
 
   private updatePointerNdc(event: PointerEvent): void {
@@ -244,16 +238,19 @@ export class BoardScene {
     this.raycaster.setFromCamera(this.pointerNdc, this.lightingAndCamera.camera);
 
     // 1. 3D Notebook if open
-    const nbKey = this.notebook3D.raycastCell(this.raycaster);
-    this.notebook3D.setHoveredCardKey(nbKey);
-    if (nbKey) {
+    const nbCell = this.notebook3D.raycastCell(this.raycaster);
+    this.notebook3D.setHoveredCell(nbCell);
+    if (nbCell || this.notebook3D.containsRay(this.raycaster)) {
       if (this.lastHoveredCardId !== null) {
         this.lastHoveredCardId = null;
         this.cardHoverCb?.(null);
       }
       this.evidenceBoard.setHoveredTarget(null, null);
+      this.circleBoard.setGunHovered(false);
+      this.circleBoard.setHoveredProp(null);
+      this.roomAndPlayers.setHoveredPlayer(null);
       this.circleBoard.setHoveredSlot(null);
-      this.renderer.domElement.style.cursor = 'pointer';
+      this.renderer.domElement.style.cursor = nbCell ? 'pointer' : 'default';
       return;
     }
 
@@ -340,7 +337,7 @@ export class BoardScene {
   };
 
   private handlePointerLeave = (): void => {
-    this.notebook3D.setHoveredCardKey(null);
+    this.notebook3D.setHoveredCell(null);
     this.evidenceBoard.setHoveredTarget(null, null);
     this.circleBoard.setGunHovered(false);
     this.circleBoard.setHoveredProp(null);
@@ -365,14 +362,17 @@ export class BoardScene {
     this.updatePointerNdc(event);
     this.raycaster.setFromCamera(this.pointerNdc, this.lightingAndCamera.camera);
 
-    const nbKey = this.notebook3D.raycastCell(this.raycaster);
-    if (nbKey) {
-      this.notebookCellClickCb?.(nbKey);
+    const nbCell = this.notebook3D.raycastCell(this.raycaster);
+    if (nbCell) {
+      this.notebookCellClickCb?.(nbCell.cardKey, nbCell.seat);
       return;
     }
 
-    if (this.notebook3D.isOpen() && !this.notebook3D.containsRay(this.raycaster)) {
-      this.notebookOutsideClickCb?.();
+    if (this.notebook3D.isOpen()) {
+      // The page swallows clicks so they never reach the table behind it
+      if (!this.notebook3D.containsRay(this.raycaster)) {
+        this.notebookOutsideClickCb?.();
+      }
       return;
     }
 
@@ -437,6 +437,7 @@ export class BoardScene {
 
       this.lightingAndCamera.update(dt);
       this.circleBoard.update(dt, this.elapsedTime);
+      this.seatBells.update(dt, this.elapsedTime);
       this.roomAndPlayers.update(dt, this.elapsedTime);
       this.evidenceBoard.update(this.elapsedTime);
       this.notebook3D.update(dt, this.lightingAndCamera.camera);
@@ -459,7 +460,8 @@ export class BoardScene {
     if (seats.size > 0) {
       this.seatCount = seats.size;
     }
-    this.circleBoard.syncSlots(slots, activeSeat);
+    this.circleBoard.syncSlots(slots);
+    this.seatBells.syncSeats(this.circleBoard.getSeatAngles());
     this.roomAndPlayers.syncSeats(this.circleBoard.getSeatAngles(), this.seatCount, activeSeat);
 
     const seat0Angle = this.circleBoard.getSeatAngle(0);
@@ -492,6 +494,7 @@ export class BoardScene {
     } else if (anim.kind === 'gunshot') {
       const targetPos = this.roomAndPlayers.getPlayerTargetPos(anim.targetSeat);
       this.circleBoard.triggerGunshot(targetPos);
+      this.lightingAndCamera.triggerGunshotShake();
       this.roomAndPlayers.triggerGunshotReaction(
         anim.targetSeat,
         anim.shooterSeat,
@@ -531,13 +534,17 @@ export class BoardScene {
   }
 
   public setPovMode(mode: PovCameraMode): void {
+    this.roomAndPlayers.setBoardView(mode === 'board');
+    this.seatBells.setBoardView(mode === 'board');
     if (this.lightingAndCamera.getPovMode() !== mode) {
       this.lightingAndCamera.setPovMode(mode, false);
     }
   }
 
   public syncCommandTray(snapshot: BoardStateSnapshot): void {
+    this.roomAndPlayers.setCast(snapshot.playerNames);
     this.evidenceBoard.sync(snapshot);
+    this.seatBells.sync(snapshot);
     const bellReady =
       snapshot.phase === 'play' &&
       snapshot.gameStatus === 'playing' &&
@@ -551,7 +558,13 @@ export class BoardScene {
   public syncCenterGun(snapshot: BoardStateSnapshot): void {
     const bulletsLeft = snapshot.gunBulletsLeft ?? 3;
     const aiming = Boolean(snapshot.gunAiming);
+    const urgent =
+      snapshot.phase === 'play' &&
+      snapshot.gameStatus === 'playing' &&
+      snapshot.activeSeat === snapshot.localSeat &&
+      snapshot.turnTimeLeft <= 8;
     this.circleBoard.syncCenterGun(bulletsLeft, aiming);
+    this.lightingAndCamera.setTensionState(aiming, urgent);
   }
 
   public syncNotebook3D(snapshot: BoardStateSnapshot, _camera?: THREE.Camera): void {
@@ -570,7 +583,7 @@ export class BoardScene {
     this.boardActionCb = cb;
   }
 
-  public onNotebookCellClick(cb: (cardKey: string) => void): void {
+  public onNotebookCellClick(cb: (cardKey: string, seat: number) => void): void {
     this.notebookCellClickCb = cb;
   }
 
@@ -631,6 +644,7 @@ export class BoardScene {
     this.resizeObserver?.disconnect();
 
     this.circleBoard.dispose();
+    this.seatBells.dispose();
     this.roomAndPlayers.dispose();
     this.evidenceBoard.dispose();
     this.notebook3D.dispose();

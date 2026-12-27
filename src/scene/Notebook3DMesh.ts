@@ -1,36 +1,63 @@
 import * as THREE from 'three';
 import {
+  CASE_FILE_SEAT,
+  buildEvidenceView,
+  notebookMarkKey,
+} from '../game/evidence';
+import {
   MANOR_LOCATIONS,
   MANOR_SUSPECTS,
   MANOR_WEAPONS,
+  SEAT_COLORS,
   type BoardStateSnapshot,
-  type CardCategory,
   type ManorCardDef,
   type NotebookMark,
 } from '../types';
 
-interface RowBound {
+export interface NotebookCell {
   cardKey: string;
-  vMin: number;
-  vMax: number;
+  seat: number;
 }
 
-const CANVAS_W = 1024;
-const CANVAS_H = 1344;
+interface CellBound extends NotebookCell {
+  x0: number;
+  x1: number;
+  y0: number;
+  y1: number;
+}
+
+const CANVAS_W = 1240;
+const CANVAS_H = 1400;
+const PAGE_W = 1;
+const PAGE_H = CANVAS_H / CANVAS_W;
+const VIEW_DISTANCE = 1.1;
+
+const INK = '#1B1A2E';
+const FACT_NO = '#6b6255';
+const SAID_NO = '#b3a88f';
+const PENCIL = '#1d5fd1';
+const GUILTY = '#b45309';
 
 const MARK_SYMBOL: Record<NotebookMark, string> = {
-  '': '·',
+  '': '',
   x: '✗',
   q: '?',
   v: '✓',
 };
 
-const MARK_COLOR: Record<NotebookMark, string> = {
-  '': '#94a3b8',
-  x: '#b91c1c',
-  q: '#b45309',
-  v: '#15803d',
-};
+const GROUPS: ReadonlyArray<{
+  title: string;
+  color: string;
+  items: readonly ManorCardDef[];
+}> = [
+  { title: 'SUSPECTS', color: '#A3212B', items: MANOR_SUSPECTS },
+  { title: 'WEAPONS', color: '#8f6a1f', items: MANOR_WEAPONS },
+  { title: 'LOCATIONS', color: '#1F6E5C', items: MANOR_LOCATIONS },
+];
+
+function cellId(cell: NotebookCell | null): string | null {
+  return cell ? notebookMarkKey(cell.cardKey, cell.seat) : null;
+}
 
 export class Notebook3DMesh {
   public readonly group = new THREE.Group();
@@ -41,35 +68,26 @@ export class Notebook3DMesh {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly texture: THREE.CanvasTexture;
 
-  private rowBounds: RowBound[] = [];
+  /** Clickable boxes only; boxes the game has already settled are left out. */
+  private cellBounds: CellBound[] = [];
   private targetOpen = false;
   private openProgress = 0;
-  private hoveredCardKey: string | null = null;
+  private hoveredCell: NotebookCell | null = null;
   private lastSnapshot: BoardStateSnapshot | null = null;
-
-  private readonly tempForward = new THREE.Vector3();
-  private readonly tempRight = new THREE.Vector3();
-  private readonly tempUp = new THREE.Vector3();
-  private readonly tiltQuat = new THREE.Quaternion().setFromAxisAngle(
-    new THREE.Vector3(0, 1, 0),
-    0.24
-  );
 
   constructor() {
     this.group.visible = false;
 
-    // Leather-bound backing cover
-    const coverGeo = new THREE.BoxGeometry(0.92, 1.18, 0.025);
-    const coverMat = new THREE.MeshStandardMaterial({
-      color: 0x2b1810,
-      roughness: 0.72,
-      metalness: 0.15,
-    });
-    this.coverMesh = new THREE.Mesh(coverGeo, coverMat);
-    this.coverMesh.position.z = -0.015;
+    // Drawn over the scene and unlit, so ink contrast never depends on room lighting
+    const overlay = { depthTest: false, depthWrite: false, transparent: true, fog: false };
+
+    this.coverMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(PAGE_W + 0.045, PAGE_H + 0.045),
+      new THREE.MeshBasicMaterial({ color: 0x2b1810, ...overlay })
+    );
+    this.coverMesh.renderOrder = 100;
     this.group.add(this.coverMesh);
 
-    // Cream paper page with high-res CanvasTexture
     this.canvas = document.createElement('canvas');
     this.canvas.width = CANVAS_W;
     this.canvas.height = CANVAS_H;
@@ -81,33 +99,30 @@ export class Notebook3DMesh {
 
     this.texture = new THREE.CanvasTexture(this.canvas);
     this.texture.colorSpace = THREE.SRGBColorSpace;
-    this.texture.minFilter = THREE.LinearFilter;
+    this.texture.minFilter = THREE.LinearMipmapLinearFilter;
     this.texture.magFilter = THREE.LinearFilter;
     this.texture.anisotropy = 4;
 
-    const pageGeo = new THREE.PlaneGeometry(0.86, 1.12);
-    const pageMat = new THREE.MeshStandardMaterial({
-      map: this.texture,
-      emissive: 0xfff8e7,
-      emissiveIntensity: 0.22,
-      roughness: 0.85,
-      metalness: 0.02,
-    });
-    this.pageMesh = new THREE.Mesh(pageGeo, pageMat);
-    this.pageMesh.position.z = 0.002;
+    this.pageMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(PAGE_W, PAGE_H),
+      new THREE.MeshBasicMaterial({ map: this.texture, toneMapped: false, ...overlay })
+    );
+    this.pageMesh.renderOrder = 101;
     this.group.add(this.pageMesh);
   }
 
   public sync(snapshot: BoardStateSnapshot): void {
     this.lastSnapshot = snapshot;
     this.targetOpen = Boolean(snapshot.notebookOpen) && snapshot.phase === 'play';
-    this.redraw(snapshot);
+    if (this.targetOpen) {
+      this.redraw(snapshot);
+    }
   }
 
-  public setHoveredCardKey(cardKey: string | null): void {
-    if (this.hoveredCardKey === cardKey) return;
-    this.hoveredCardKey = cardKey;
-    if (this.lastSnapshot) {
+  public setHoveredCell(cell: NotebookCell | null): void {
+    if (cellId(this.hoveredCell) === cellId(cell)) return;
+    this.hoveredCell = cell;
+    if (this.lastSnapshot && this.targetOpen) {
       this.redraw(this.lastSnapshot);
     }
   }
@@ -117,196 +132,207 @@ export class Notebook3DMesh {
   }
 
   public containsRay(raycaster: THREE.Raycaster): boolean {
-    if (!this.group.visible || this.openProgress < 0.35) return false;
+    if (!this.isOpen()) return false;
     return raycaster.intersectObjects([this.pageMesh, this.coverMesh], false).length > 0;
   }
 
-  public raycastCell(raycaster: THREE.Raycaster): string | null {
-    if (!this.group.visible || this.openProgress < 0.35) return null;
-    const hits = raycaster.intersectObject(this.pageMesh, false);
-    if (hits.length === 0) return null;
-    const uv = hits[0].uv;
+  public raycastCell(raycaster: THREE.Raycaster): NotebookCell | null {
+    if (!this.isOpen()) return null;
+    const uv = raycaster.intersectObject(this.pageMesh, false)[0]?.uv;
     if (!uv) return null;
-
-    for (const row of this.rowBounds) {
-      if (uv.y >= row.vMin && uv.y <= row.vMax) {
-        return row.cardKey;
-      }
-    }
-    return null;
+    const x = uv.x * CANVAS_W;
+    const y = (1 - uv.y) * CANVAS_H;
+    const hit = this.cellBounds.find((b) => x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1);
+    return hit ? { cardKey: hit.cardKey, seat: hit.seat } : null;
   }
 
-  private getCardName(def: ManorCardDef): string {
-    return def.label;
+  /** Shortens text with an ellipsis until it fits. */
+  private fitText(text: string, maxWidth: number): string {
+    if (this.ctx.measureText(text).width <= maxWidth) return text;
+    let out = text;
+    while (out.length > 1 && this.ctx.measureText(`${out}…`).width > maxWidth) {
+      out = out.slice(0, -1);
+    }
+    return `${out.trimEnd()}…`;
   }
 
   private redraw(snapshot: BoardStateSnapshot): void {
     const ctx = this.ctx;
-    this.rowBounds = [];
+    const me = snapshot.localSeat;
+    const view = buildEvidenceView(snapshot);
+    const marks = snapshot.nbMarksBySeat[me] ?? {};
+    const hoveredId = cellId(this.hoveredCell);
+    this.cellBounds = [];
 
-    // Cream paper background
+    const left = 28;
+    const right = CANVAS_W - 28;
+    const nameW = 340;
+    const columns = [
+      ...Array.from({ length: snapshot.seatCount }, (_, seat) => seat),
+      CASE_FILE_SEAT,
+    ];
+    const gridX = left + nameW;
+    const colW = (right - gridX) / columns.length;
+
     ctx.fillStyle = '#FBF4E4';
     ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-
-    // Subtle paper border
-    ctx.strokeStyle = '#d6c7a9';
-    ctx.lineWidth = 4;
-    ctx.strokeRect(10, 10, CANVAS_W - 20, CANVAS_H - 20);
-
-    // Title header
-    ctx.fillStyle = '#1B1A2E';
-    ctx.font = 'bold 34px Georgia, serif';
     ctx.textBaseline = 'middle';
+
+    // Title
+    ctx.fillStyle = INK;
+    ctx.font = 'bold 38px Georgia, serif';
     ctx.textAlign = 'left';
-    const title = 'DETECTIVE NOTEBOOK';
-    ctx.fillText(title, 34, 48);
-
-    ctx.fillStyle = '#64748b';
-    ctx.font = 'bold 22px sans-serif';
+    ctx.fillText('Detective Notebook', left + 6, 46);
+    ctx.fillStyle = FACT_NO;
+    ctx.font = '600 24px sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText('[Q] Close', CANVAS_W - 34, 48);
+    ctx.fillText('Q to close', right - 6, 46);
 
-    // Column layout
-    const seatCount = Math.max(2, snapshot.seatCount);
-    const nameColX = 34;
-    const nameColW = 470;
-    const colAreaW = CANVAS_W - 34 - (nameColX + nameColW);
-    const colW = colAreaW / seatCount;
+    // Column headers: player colour + name
+    const headerY = 84;
+    const headerH = 70;
+    columns.forEach((seat, i) => {
+      const x = gridX + colW * i;
+      const isCase = seat === CASE_FILE_SEAT;
+      ctx.fillStyle = isCase ? INK : SEAT_COLORS[seat % SEAT_COLORS.length];
+      ctx.fillRect(x + 3, headerY, colW - 6, 10);
+      const name = isCase
+        ? 'Case file'
+        : seat === me
+          ? 'You'
+          : (snapshot.playerNames[seat] ?? `P${seat + 1}`);
+      ctx.fillStyle = INK;
+      ctx.font = `bold ${columns.length > 6 ? 21 : 25}px sans-serif`;
+      ctx.textAlign = 'center';
+      // Two lines keep "Detective 2" and "Detective 3" apart in narrow columns
+      const words = name.split(' ');
+      const wraps = words.length > 1 && ctx.measureText(name).width > colW - 10;
+      const lines = wraps ? [words.slice(0, -1).join(' '), words[words.length - 1]] : [name];
+      lines.forEach((line, n) => {
+        const lineY = headerY + (wraps ? 28 + n * 24 : 40);
+        ctx.fillText(this.fitText(line, colW - 6), x + colW / 2, lineY);
+      });
+    });
 
-    // Column headers (You, P2..PN)
-    const headerY = 92;
-    ctx.fillStyle = '#334155';
-    ctx.font = 'bold 22px sans-serif';
-    ctx.textAlign = 'center';
-    for (let s = 0; s < seatCount; s++) {
-      const cx = nameColX + nameColW + colW * (s + 0.5);
-      ctx.fillText(s === snapshot.localSeat ? 'You' : `P${s + 1}`, cx, headerY);
-    }
+    let y = headerY + headerH;
+    const groupH = 34;
+    const rowH = 50;
+    const gridTop = y;
 
-    // Build lookup sets for Seat 0
-    const localSeat = snapshot.localSeat;
-    const heldKeys = new Set(
-      snapshot.cards
-        .filter((c) => c.ownerSeat === localSeat && c.zone === 'hand')
-        .map((c) => c.cardKey)
-    );
-    const secretKeys = new Set(snapshot.secretsBySeat[localSeat] ?? []);
-    const seenBySeatMap = new Map<string, Set<number>>();
-    for (const rec of snapshot.seenBySeat[localSeat] ?? []) {
-      const set = seenBySeatMap.get(rec.cardKey) ?? new Set<number>();
-      set.add(rec.bySeat);
-      seenBySeatMap.set(rec.cardKey, set);
-    }
-    const marks = snapshot.nbMarksBySeat[localSeat] ?? {};
-    const solutionKeys = new Set<string>();
-    if (snapshot.revealedSolution) {
-      solutionKeys.add(snapshot.revealedSolution.s);
-      solutionKeys.add(snapshot.revealedSolution.w);
-      solutionKeys.add(snapshot.revealedSolution.l);
-    }
-
-    const groups: Array<{
-      cat: CardCategory;
-      title: string;
-      color: string;
-      items: readonly ManorCardDef[];
-    }> = [
-      { cat: 'suspect', title: 'SUSPECTS', color: '#A3212B', items: MANOR_SUSPECTS },
-      { cat: 'weapon', title: 'WEAPONS', color: '#8f6a1f', items: MANOR_WEAPONS },
-      { cat: 'location', title: 'LOCATIONS', color: '#1F6E5C', items: MANOR_LOCATIONS },
-    ];
-
-    let y = 116;
-    const groupH = 38;
-    const rowH = 48;
-
-    for (const grp of groups) {
-      // Group banner
+    for (const grp of GROUPS) {
       ctx.fillStyle = grp.color;
-      ctx.fillRect(26, y, CANVAS_W - 52, groupH);
+      ctx.fillRect(left, y, right - left, groupH);
       ctx.fillStyle = '#FFFFFF';
       ctx.font = 'bold 22px sans-serif';
       ctx.textAlign = 'left';
-      ctx.fillText(grp.title, 40, y + groupH / 2 + 1);
-      y += groupH + 2;
+      ctx.fillText(grp.title, left + 10, y + groupH / 2 + 1);
+      y += groupH;
 
       for (const item of grp.items) {
-        const isHeld = heldKeys.has(item.id);
-        const isSecret = secretKeys.has(item.id);
-        const isKnown = isHeld || isSecret;
-        const isSol = solutionKeys.has(item.id);
-        const isHovered = this.hoveredCardKey === item.id;
+        const midY = y + rowH / 2 + 1;
+        const guilty = view.isSolution(item.id);
+        const ruledOut = view.isRuledOut(item.id);
 
-        if (isSol) {
-          ctx.fillStyle = 'rgba(227, 185, 78, 0.38)';
-          ctx.fillRect(26, y, CANVAS_W - 52, rowH);
-        } else if (isHovered) {
-          ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
-          ctx.fillRect(26, y, CANVAS_W - 52, rowH);
-        } else if (isKnown) {
-          ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
-          ctx.fillRect(26, y, CANVAS_W - 52, rowH);
+        if (guilty) {
+          ctx.fillStyle = '#F6DC94';
+          ctx.fillRect(left, y, right - left, rowH);
+        } else if (ruledOut) {
+          ctx.fillStyle = '#EBE2CD';
+          ctx.fillRect(left, y, right - left, rowH);
         }
 
-        // Row bottom divider
-        ctx.strokeStyle = '#e5dcc7';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(26, y + rowH);
-        ctx.lineTo(CANVAS_W - 26, y + rowH);
-        ctx.stroke();
-
-        // Card name
-        const label = this.getCardName(item);
-        ctx.fillStyle = isKnown ? '#64748b' : '#1B1A2E';
-        ctx.font = isSol ? 'bold 26px sans-serif' : 'bold 24px sans-serif';
+        ctx.fillStyle = ruledOut ? FACT_NO : INK;
+        ctx.font = `${ruledOut ? '500' : 'bold'} 28px sans-serif`;
         ctx.textAlign = 'left';
-        ctx.fillText(label, nameColX + 6, y + rowH / 2 + 1, nameColW - 18);
-
-        if (isKnown) {
-          const textW = Math.min(nameColW - 24, ctx.measureText(label).width);
-          ctx.strokeStyle = '#64748b';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.moveTo(nameColX + 6, y + rowH / 2 + 1);
-          ctx.lineTo(nameColX + 6 + textW, y + rowH / 2 + 1);
-          ctx.stroke();
+        const label = this.fitText(item.label, nameW - 20);
+        ctx.fillText(label, left + 10, midY);
+        if (ruledOut) {
+          ctx.fillRect(left + 10, midY - 1, ctx.measureText(label).width, 2);
         }
 
-        // Cell marks per seat
-        const seenSet = seenBySeatMap.get(item.id);
-        const manualMark = marks[item.id] ?? '';
-        ctx.textAlign = 'center';
-        ctx.font = 'bold 26px sans-serif';
+        columns.forEach((seat, i) => {
+          const x = gridX + colW * i;
+          const cx = x + colW / 2;
+          const fact = view.factFor(item.id, seat);
+          const id = notebookMarkKey(item.id, seat);
+          const mark = marks[id] ?? '';
 
-        for (let s = 0; s < seatCount; s++) {
-          const cx = nameColX + nameColW + colW * (s + 0.5);
-          if (s === localSeat) {
-            const sym = isHeld ? '✓' : isSecret ? '★' : MARK_SYMBOL[manualMark];
-            ctx.fillStyle = isHeld ? '#15803d' : isSecret ? '#b45309' : MARK_COLOR[manualMark];
-            ctx.fillText(sym, cx, y + rowH / 2 + 1);
-          } else if (seenSet?.has(s)) {
-            ctx.fillStyle = '#0369a1';
-            ctx.fillText('✓', cx, y + rowH / 2 + 1);
-          } else {
-            ctx.fillStyle = '#cbd5e1';
-            ctx.fillText('·', cx, y + rowH / 2 + 1);
+          if (fact === '' || fact === 'said-no') {
+            this.cellBounds.push({
+              cardKey: item.id,
+              seat,
+              x0: x,
+              x1: x + colW,
+              y0: y,
+              y1: y + rowH,
+            });
+            if (hoveredId === id) {
+              ctx.fillStyle = 'rgba(29, 95, 209, 0.16)';
+              ctx.fillRect(x, y, colW, rowH);
+            }
           }
-        }
 
-        // Store UV bounds (note: canvas y=0 is UV v=1)
-        const vMax = 1 - y / CANVAS_H;
-        const vMin = 1 - (y + rowH) / CANVAS_H;
-        this.rowBounds.push({ cardKey: item.id, vMin, vMax });
+          ctx.textAlign = 'center';
+          if (fact === 'has') {
+            ctx.fillStyle = seat === CASE_FILE_SEAT ? GUILTY : INK;
+            ctx.font = 'bold 36px sans-serif';
+            ctx.fillText(seat === CASE_FILE_SEAT ? '★' : '✓', cx, midY);
+          } else if (fact === 'not') {
+            ctx.fillStyle = FACT_NO;
+            ctx.font = 'bold 28px sans-serif';
+            ctx.fillText('✗', cx, midY);
+          } else {
+            if (fact === 'said-no') {
+              // Stays visible in the corner when the player adds their own mark
+              ctx.fillStyle = SAID_NO;
+              ctx.font = `${mark ? 20 : 28}px sans-serif`;
+              ctx.fillText('✗', mark ? x + 18 : cx, midY);
+            }
+            if (mark) {
+              ctx.fillStyle = PENCIL;
+              ctx.font = 'bold 36px sans-serif';
+              const symbol =
+                mark === 'v' && seat === CASE_FILE_SEAT ? '★' : MARK_SYMBOL[mark];
+              ctx.fillText(symbol, cx, midY);
+            }
+          }
+        });
 
+        ctx.fillStyle = '#DCD0B4';
+        ctx.fillRect(left, y + rowH - 1, right - left, 1.5);
         y += rowH;
       }
+    }
+
+    // Column rules; the case-file column gets a heavier one
+    columns.forEach((seat, i) => {
+      ctx.fillStyle = seat === CASE_FILE_SEAT ? INK : '#DCD0B4';
+      ctx.fillRect(gridX + colW * i - 1, gridTop, seat === CASE_FILE_SEAT ? 3 : 1.5, y - gridTop);
+    });
+
+    // Legend
+    ctx.textAlign = 'left';
+    ctx.font = '600 23px sans-serif';
+    const legendY = y + 42;
+    let x = left + 6;
+    const legend: Array<[string, string, string]> = [
+      ['✓ ✗', INK, 'Certain'],
+      ['✗', SAID_NO, 'Said no, could be a lie'],
+      ['✓ ✗ ?', PENCIL, 'Your marks: click any open box'],
+    ];
+    for (const [symbol, color, text] of legend) {
+      ctx.fillStyle = color;
+      ctx.fillText(symbol, x, legendY);
+      x += ctx.measureText(symbol).width + 12;
+      ctx.fillStyle = INK;
+      ctx.fillText(text, x, legendY);
+      x += ctx.measureText(text).width + 44;
     }
 
     this.texture.needsUpdate = true;
   }
 
-  public update(dt: number, camera: THREE.Camera): void {
+  public update(dt: number, camera: THREE.PerspectiveCamera): void {
     const goal = this.targetOpen ? 1 : 0;
     const step = 1 - Math.exp(-11 * Math.min(dt, 0.1));
     this.openProgress += (goal - this.openProgress) * step;
@@ -316,25 +342,25 @@ export class Notebook3DMesh {
       this.group.visible = false;
       return;
     }
-
     this.group.visible = true;
 
-    this.tempForward.set(0, 0, -1).applyQuaternion(camera.quaternion);
-    this.tempRight.set(1, 0, 0).applyQuaternion(camera.quaternion);
-    this.tempUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
+    // Fit the page to the viewport below the top bar, flat to the camera
+    const viewH = 2 * VIEW_DISTANCE * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+    const viewW = viewH * camera.aspect;
+    const scale = Math.min((viewH * 0.83) / PAGE_H, (viewW * 0.94) / PAGE_W);
+    const openX = -viewW / 2 + viewW * 0.03 + (PAGE_W * scale) / 2;
+    const closedX = -viewW / 2 - PAGE_W * scale;
 
-    // Slide cleanly from lower-left into Seat 0's left-front POV
-    const rightOffset = THREE.MathUtils.lerp(-1.2, -0.74, this.openProgress);
-    const upOffset = THREE.MathUtils.lerp(-0.95, 0.02, this.openProgress);
-    const forwardOffset = THREE.MathUtils.lerp(1.25, 1.56, this.openProgress);
-
+    this.group.scale.setScalar(scale);
     this.group.position
-      .copy(camera.position)
-      .addScaledVector(this.tempForward, forwardOffset)
-      .addScaledVector(this.tempRight, rightOffset)
-      .addScaledVector(this.tempUp, upOffset);
-
-    this.group.quaternion.copy(camera.quaternion).multiply(this.tiltQuat);
+      .set(
+        THREE.MathUtils.lerp(closedX, openX, this.openProgress),
+        -viewH * 0.055,
+        -VIEW_DISTANCE
+      )
+      .applyQuaternion(camera.quaternion)
+      .add(camera.position);
+    this.group.quaternion.copy(camera.quaternion);
   }
 
   public dispose(): void {

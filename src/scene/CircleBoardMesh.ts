@@ -1,5 +1,8 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { BoardSlot, SeatId, ZoneType } from '../types';
+import { OWN_BELL_POS } from './SeatBells';
+import { TABLE_SCALE } from './tableLayout';
 
 interface SlotVisual {
   slot: BoardSlot;
@@ -9,13 +12,6 @@ interface SlotVisual {
   fillMesh: THREE.Mesh;
   baseFrameColor: number;
   baseFillColor: number;
-}
-
-interface SeatBeacon {
-  seatIndex: number;
-  angle: number;
-  gemMesh: THREE.Mesh;
-  ringMesh: THREE.Mesh;
 }
 
 interface RingPulseState {
@@ -47,17 +43,14 @@ export class CircleBoardMesh {
   private readonly tableGroup = new THREE.Group();
   private readonly sectorLinesGroup = new THREE.Group();
   private readonly slotsGroup = new THREE.Group();
-  private readonly beaconsGroup = new THREE.Group();
 
   private slotVisuals = new Map<string, SlotVisual>();
-  private seatBeacons: SeatBeacon[] = [];
   private tableRings: TableRingRef[] = [];
   private effectRingMesh: THREE.Mesh | null = null;
   private activeRingPulse: RingPulseState | null = null;
   private seatAngles = new Map<SeatId, number>();
   private highlightedSlotIds = new Set<string>();
   private hoveredSlotId: string | null = null;
-  private activeSeat: SeatId = 0;
   private lastSeatCount = -1;
 
   // Interactive Seat 0 table props (Turn Bell & Role Dossier Plaque)
@@ -90,8 +83,9 @@ export class CircleBoardMesh {
   private gunAimTarget = new THREE.Vector3(0, 0.55, -2.5);
   private gunFlashTimer = 0;
   private gunRecoil = 0;
-  private readonly gunRestPos = new THREE.Vector3(0.72, 0.09, 0.18);
-  private readonly gunAimPos = new THREE.Vector3(0.35, 1.35, 2.25);
+  private readonly gunRestPos = new THREE.Vector3(0.72, 0.21, 0.18);
+  private readonly gunAimPos = new THREE.Vector3(0.35, 1.45, 3.4);
+  private fallbackTableMeshes: THREE.Object3D[] = [];
 
   // Compact pad dimensions for the 3 center solution slots
   private readonly padWidth = 0.86;
@@ -110,7 +104,8 @@ export class CircleBoardMesh {
     this.group.add(this.tableGroup);
     this.group.add(this.sectorLinesGroup);
     this.group.add(this.slotsGroup);
-    this.group.add(this.beaconsGroup);
+    this.tableGroup.scale.set(TABLE_SCALE, 1, TABLE_SCALE);
+    this.sectorLinesGroup.scale.copy(this.tableGroup.scale);
 
     this.buildTableBase();
   }
@@ -147,9 +142,10 @@ export class CircleBoardMesh {
       metalness: 0.2,
     });
     const outerRim = new THREE.Mesh(outerRimGeo, outerRimMat);
-    outerRim.position.y = -0.15;
+    outerRim.position.y = -0.03;
     outerRim.receiveShadow = true;
     this.tableGroup.add(outerRim);
+    this.fallbackTableMeshes.push(outerRim);
     this.disposableGeometries.push(outerRimGeo);
     this.disposableMaterials.push(outerRimMat);
 
@@ -162,13 +158,14 @@ export class CircleBoardMesh {
     });
     const bevel = new THREE.Mesh(bevelGeo, bevelMat);
     bevel.rotation.x = Math.PI / 2;
-    bevel.position.y = 0.0;
+    bevel.position.y = 0.12;
     bevel.receiveShadow = true;
     this.tableGroup.add(bevel);
+    this.fallbackTableMeshes.push(bevel);
     this.disposableGeometries.push(bevelGeo);
     this.disposableMaterials.push(bevelMat);
 
-    // 3. Compact dark felt play surface (radius 2.82)
+    // 3. Compact dark felt play surface (radius 2.82, y = 0.12)
     const feltGeo = new THREE.CylinderGeometry(2.82, 2.82, 0.08, 32);
     const feltMat = new THREE.MeshStandardMaterial({
       color: 0x080e17,
@@ -176,20 +173,21 @@ export class CircleBoardMesh {
       metalness: 0.04,
     });
     const felt = new THREE.Mesh(feltGeo, feltMat);
-    felt.position.y = -0.04;
+    felt.position.y = 0.08;
     felt.receiveShadow = true;
     this.tableGroup.add(felt);
+    this.fallbackTableMeshes.push(felt);
     this.disposableGeometries.push(feltGeo);
     this.disposableMaterials.push(feltMat);
 
-    // 4. Central Case Envelope ring + outer divider ring
+    // 4. Central Case Envelope ring + outer divider ring (flush on y = 0.125)
     const ringSpecs = [
       { radius: 2.28, width: 0.04, color: 0xb45309, emissive: 0x78350f, emissiveIntensity: 0.35 },
       { radius: 1.05, width: 0.035, color: 0x475569, emissive: 0x1e293b, emissiveIntensity: 0.2 },
     ];
 
     for (const spec of ringSpecs) {
-      const ringGeo = new THREE.RingGeometry(spec.radius - spec.width / 2, spec.radius + spec.width / 2, 32);
+      const ringGeo = new THREE.RingGeometry(spec.radius - spec.width / 2, spec.radius + spec.width / 2, 64);
       const ringMat = new THREE.MeshStandardMaterial({
         color: spec.color,
         emissive: spec.emissive,
@@ -200,7 +198,7 @@ export class CircleBoardMesh {
       });
       const ring = new THREE.Mesh(ringGeo, ringMat);
       ring.rotation.x = -Math.PI / 2;
-      ring.position.y = 0.004;
+      ring.position.y = 0.125;
       ring.receiveShadow = true;
       this.tableGroup.add(ring);
       this.tableRings.push({
@@ -214,7 +212,7 @@ export class CircleBoardMesh {
     }
 
     // Glowing effect ring overlay for Suggest / Show / Accuse animations
-    const effectGeo = new THREE.RingGeometry(2.14, 2.42, 32);
+    const effectGeo = new THREE.RingGeometry(2.14, 2.42, 64);
     const effectMat = new THREE.MeshStandardMaterial({
       color: 0xfbbf24,
       emissive: 0xf59e0b,
@@ -228,14 +226,14 @@ export class CircleBoardMesh {
     });
     const effectRing = new THREE.Mesh(effectGeo, effectMat);
     effectRing.rotation.x = -Math.PI / 2;
-    effectRing.position.y = 0.009;
+    effectRing.position.y = 0.129;
     this.tableGroup.add(effectRing);
     this.effectRingMesh = effectRing;
     this.disposableGeometries.push(effectGeo);
     this.disposableMaterials.push(effectMat);
 
-    // 5. Brass rim studs around the bevel ring
-    const studGeo = new THREE.CylinderGeometry(0.042, 0.052, 0.03, 8);
+    // 5. Brass rim studs (fallback)
+    const studGeo = new THREE.CylinderGeometry(0.042, 0.052, 0.03, 12);
     const studMat = new THREE.MeshStandardMaterial({
       color: 0xd97706,
       roughness: 0.3,
@@ -246,13 +244,14 @@ export class CircleBoardMesh {
     for (let i = 0; i < 16; i++) {
       const a = (i / 16) * Math.PI * 2;
       const stud = new THREE.Mesh(studGeo, studMat);
-      stud.position.set(Math.cos(a) * 2.88, 0.045, Math.sin(a) * 2.88);
+      stud.position.set(Math.cos(a) * 2.88, 0.165, Math.sin(a) * 2.88);
       this.tableGroup.add(stud);
+      this.fallbackTableMeshes.push(stud);
     }
 
-    // 6. Central 3D Case File Folder with red "TOP SECRET" ribbon & wax seal
+    // 6. Central 3D Case File Folder with red "TOP SECRET" ribbon & wax seal (on y = 0.132)
     const folderGroup = new THREE.Group();
-    folderGroup.position.set(0, 0.012, 0);
+    folderGroup.position.set(0, 0.132, 0);
     folderGroup.rotation.y = 0.1;
 
     const folderGeo = new THREE.BoxGeometry(1.38, 0.024, 1.0);
@@ -305,6 +304,36 @@ export class CircleBoardMesh {
     // 7. Interactive 3D Brass Turn Bell (right of Seat 0) & Role Dossier Plaque (left of Seat 0)
     this.buildInteractiveProps(studMat);
     this.buildCenterGun(studMat);
+    this.loadParlorTableModel();
+  }
+
+  private loadParlorTableModel(): void {
+    const loader = new GLTFLoader();
+    loader.load(
+      '/models/table_parlor.glb',
+      (gltf) => {
+        const model = gltf.scene;
+        model.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) {
+            obj.castShadow = true;
+            obj.receiveShadow = true;
+          }
+          // The two far candles stand where the players' bells go, so pull them inwards
+          if (/^Candle\w+_[01]$/.test(obj.name)) {
+            obj.position.x *= 0.74;
+            obj.position.z *= 0.74;
+          }
+        });
+        this.tableGroup.add(model);
+        for (const m of this.fallbackTableMeshes) {
+          m.visible = false;
+        }
+      },
+      undefined,
+      () => {
+        // Fallback procedural table stays visible if model fails to load
+      }
+    );
   }
 
   private buildCenterGun(brassMat: THREE.MeshStandardMaterial): void {
@@ -498,9 +527,9 @@ export class CircleBoardMesh {
   }
 
   private buildInteractiveProps(brassMat: THREE.MeshStandardMaterial): void {
-    // --- Brass Turn Bell (x = 1.15, z = 2.02) ---
+    // --- Your brass turn bell ---
     const bellGroup = new THREE.Group();
-    bellGroup.position.set(1.15, 0.01, 2.02);
+    bellGroup.position.copy(OWN_BELL_POS);
 
     const bellBaseGeo = new THREE.CylinderGeometry(0.22, 0.25, 0.05, 16);
     const bellBaseMat = new THREE.MeshStandardMaterial({
@@ -548,14 +577,14 @@ export class CircleBoardMesh {
     bellRing.position.y = 0.008;
     bellGroup.add(bellRing);
 
-    this.tableGroup.add(bellGroup);
+    this.group.add(bellGroup);
     this.bellGroup = bellGroup;
     this.bellDomeMat = bellDomeMat;
     this.bellRingMat = bellRingMat;
 
-    // --- Role Dossier Plaque (x = -1.15, z = 2.02) ---
+    // --- Role Dossier Plaque ---
     const roleGroup = new THREE.Group();
-    roleGroup.position.set(-1.15, 0.015, 2.02);
+    roleGroup.position.set(-1.2, 0.135, 1.95);
     roleGroup.rotation.y = 0.24;
 
     const plaqueGeo = new THREE.BoxGeometry(0.56, 0.03, 0.38);
@@ -579,8 +608,9 @@ export class CircleBoardMesh {
 
     const roleTex = new THREE.CanvasTexture(plaqueCanvas);
     roleTex.colorSpace = THREE.SRGBColorSpace;
-    roleTex.minFilter = THREE.NearestFilter;
-    roleTex.magFilter = THREE.NearestFilter;
+    roleTex.minFilter = THREE.LinearFilter;
+    roleTex.magFilter = THREE.LinearFilter;
+    roleTex.anisotropy = 4;
 
     const roleMat = new THREE.MeshStandardMaterial({
       map: roleTex,
@@ -608,7 +638,7 @@ export class CircleBoardMesh {
     roleBorder.position.y = 0.017;
     roleGroup.add(roleBorder);
 
-    this.tableGroup.add(roleGroup);
+    this.group.add(roleGroup);
     this.roleGroup = roleGroup;
     this.roleMat = roleMat;
     this.roleBorderMat = roleBorderMat;
@@ -633,10 +663,10 @@ export class CircleBoardMesh {
     if (this.hoveredProp === prop) return;
     this.hoveredProp = prop;
     if (this.bellGroup) {
-      this.bellGroup.position.y = prop === 'bell' ? 0.03 : 0.01;
+      this.bellGroup.position.y = prop === 'bell' ? 0.145 : 0.125;
     }
     if (this.roleGroup) {
-      this.roleGroup.position.y = prop === 'role' ? 0.035 : 0.015;
+      this.roleGroup.position.y = prop === 'role' ? 0.155 : 0.135;
     }
     if (this.roleMat && this.roleBorderMat) {
       this.roleMat.emissiveIntensity = prop === 'role' ? 0.55 : 0.22;
@@ -648,10 +678,8 @@ export class CircleBoardMesh {
     return this.interactivePropMeshes;
   }
 
-  public syncSlots(slots: BoardSlot[], activeSeat: SeatId): void {
-    this.activeSeat = activeSeat;
-
-    // Derive seat angles from hand or board_slot slots so beacons & sectors match
+  public syncSlots(slots: BoardSlot[]): void {
+    // Derive seat angles from hand or board_slot slots so bells & sectors match
     this.seatAngles.clear();
     const seatVectors = new Map<SeatId, { x: number; z: number; count: number }>();
 
@@ -672,9 +700,8 @@ export class CircleBoardMesh {
     }
 
     const seatCount = Math.max(1, this.seatAngles.size || 4);
-    if (seatCount !== this.lastSeatCount || this.seatBeacons.length !== seatCount) {
+    if (seatCount !== this.lastSeatCount) {
       this.rebuildSectorLines(seatCount);
-      this.rebuildSeatBeacons(seatCount);
       this.lastSeatCount = seatCount;
     }
 
@@ -709,7 +736,6 @@ export class CircleBoardMesh {
     }
 
     this.refreshSlotMaterials();
-    this.refreshBeacons();
   }
 
   private rebuildSectorLines(seatCount: number): void {
@@ -760,47 +786,6 @@ export class CircleBoardMesh {
     }
   }
 
-  private rebuildSeatBeacons(seatCount: number): void {
-    while (this.beaconsGroup.children.length > 0) {
-      const child = this.beaconsGroup.children[0] as THREE.Mesh;
-      this.beaconsGroup.remove(child);
-      child.geometry.dispose();
-      (child.material as THREE.Material).dispose();
-    }
-    this.seatBeacons = [];
-
-    const radius = 2.88;
-    for (let i = 0; i < seatCount; i++) {
-      const angle = this.seatAngles.get(i) ?? (i / seatCount) * Math.PI * 2;
-      const x = Math.cos(angle) * radius;
-      const z = Math.sin(angle) * radius;
-
-      const baseGeo = new THREE.CylinderGeometry(0.11, 0.13, 0.05, 12);
-      const baseMat = new THREE.MeshStandardMaterial({
-        color: 0x1e293b,
-        roughness: 0.45,
-        metalness: 0.7,
-      });
-      const baseMesh = new THREE.Mesh(baseGeo, baseMat);
-      baseMesh.position.set(x, 0.02, z);
-      this.beaconsGroup.add(baseMesh);
-
-      const gemGeo = new THREE.CylinderGeometry(0.065, 0.065, 0.06, 12);
-      const gemMat = new THREE.MeshStandardMaterial({
-        color: 0x475569,
-        emissive: 0x000000,
-        emissiveIntensity: 0.4,
-        roughness: 0.3,
-        metalness: 0.3,
-      });
-      const gemMesh = new THREE.Mesh(gemGeo, gemMat);
-      gemMesh.position.set(x, 0.045, z);
-      this.beaconsGroup.add(gemMesh);
-
-      this.seatBeacons.push({ seatIndex: i, angle, gemMesh, ringMesh: baseMesh });
-    }
-  }
-
   private clearSlotVisuals(): void {
     for (const visual of this.slotVisuals.values()) {
       this.slotsGroup.remove(visual.group);
@@ -814,7 +799,7 @@ export class CircleBoardMesh {
   private createSlotVisual(slot: BoardSlot): void {
     const style = ZONE_STYLE[slot.zone];
     const group = new THREE.Group();
-    group.position.set(slot.position.x * 0.72, slot.position.y + 0.006, slot.position.z * 0.72);
+    group.position.set(slot.position.x * 0.72, slot.position.y + 0.092, slot.position.z * 0.72);
     group.rotation.y = slot.rotationY;
 
     const fillMat = new THREE.MeshStandardMaterial({
@@ -908,21 +893,6 @@ export class CircleBoardMesh {
         fillMat.color.setHex(visual.baseFillColor);
         fillMat.opacity = ZONE_STYLE[visual.slot.zone].fillOpacity;
         visual.group.position.y = visual.slot.position.y + 0.006;
-      }
-    }
-  }
-
-  private refreshBeacons(): void {
-    for (const beacon of this.seatBeacons) {
-      const mat = beacon.gemMesh.material as THREE.MeshStandardMaterial;
-      if (beacon.seatIndex === this.activeSeat) {
-        mat.color.setHex(0xfbbf24);
-        mat.emissive.setHex(0xf59e0b);
-        mat.emissiveIntensity = 1.1;
-      } else {
-        mat.color.setHex(0x334155);
-        mat.emissive.setHex(0x090d16);
-        mat.emissiveIntensity = 0.1;
       }
     }
   }
@@ -1034,13 +1004,6 @@ export class CircleBoardMesh {
         this.bellDomeMat.emissiveIntensity = isHover ? 0.75 : 0.22;
         this.bellRingMat.opacity = isHover ? 0.65 : 0.25;
         this.bellRingMat.emissiveIntensity = isHover ? 0.7 : 0.2;
-      }
-    }
-
-    for (const beacon of this.seatBeacons) {
-      if (beacon.seatIndex === this.activeSeat) {
-        const mat = beacon.gemMesh.material as THREE.MeshStandardMaterial;
-        mat.emissiveIntensity = 0.95 + Math.sin(elapsedTime * 3.2) * 0.35;
       }
     }
 
