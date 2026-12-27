@@ -16,7 +16,7 @@ function bootstrap(): void {
 
   app.style.position = 'relative';
   app.style.width = '100vw';
-  app.style.height = '100vh';
+  app.style.height = '100dvh';
   app.style.overflow = 'hidden';
 
   const sceneContainer = document.createElement('div');
@@ -29,6 +29,10 @@ function bootstrap(): void {
   const cardManager = new CardManager(boardScene.getCardGroup());
   const soundEngine = new SoundEngine();
   let lastAnimId = 0;
+  let modalOpen = false;
+  // The clock stops while a window is open or the player is in another tab
+  const syncTimerPause = () => stateManager.setTimerPaused(modalOpen || document.hidden);
+  document.addEventListener('visibilitychange', syncTimerPause);
   let prevPhase: string | null = null;
   let prevActiveSeat: number | null = null;
   let prevCheckingSeat: number | null = null;
@@ -48,9 +52,6 @@ function bootstrap(): void {
   const hud = new HudOverlay(app, {
     onCreateRoom: (hostName: string) => {
       stateManager.createRoom(hostName);
-    },
-    onJoinRoom: (code: string, name: string) => {
-      stateManager.joinRoom(code, name);
     },
     onAddPlayer: (name: string) => {
       stateManager.addLobbyPlayer(name);
@@ -124,7 +125,8 @@ function bootstrap(): void {
       lockSeatZeroCamera();
     },
     onModalChange: (isOpen: boolean) => {
-      stateManager.setTimerPaused(isOpen);
+      modalOpen = isOpen;
+      syncTimerPause();
     },
     isMuted: () => soundEngine.isMuted(),
     onToggleMute: () => soundEngine.toggleMuted(),
@@ -432,12 +434,27 @@ function bootstrap(): void {
     hud.update(snapshot);
   });
 
-  window.addEventListener('beforeunload', () => {
-    window.removeEventListener('keydown', handleKeyDown);
-    sceneContainer.removeEventListener('dblclick', handleDblClick);
-    soundEngine.dispose();
-    stateManager.dispose();
-  });
 }
 
-bootstrap();
+/** Card and tag textures are drawn once, so the fonts have to be in first. */
+async function start(): Promise<void> {
+  const fonts = Promise.all([
+    document.fonts.load("700 16px 'Inter'"),
+    document.fonts.load("700 16px 'Playfair Display'"),
+  ]).catch(() => undefined);
+  await Promise.race([fonts, new Promise((done) => window.setTimeout(done, 2500))]);
+  const boot = document.getElementById('boot');
+  try {
+    bootstrap();
+    boot?.remove();
+  } catch (error) {
+    console.error(error);
+    document.querySelectorAll('#app > *').forEach((el) => el.remove());
+    if (boot) {
+      boot.textContent =
+        'Manor Mystery could not start. It needs a browser with 3D graphics (WebGL) turned on. Try updating your browser, or open the game on another device.';
+    }
+  }
+}
+
+void start();

@@ -10,3 +10,5 @@ dist/
 __pycache__/
 # Seated suspects: no longer at the table, rebuilt by art/export_seated.py
 public/models/s[0-5].glb
+
+.vercel

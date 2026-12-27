@@ -245,7 +245,6 @@ export type TableAnimationEvent =
 
 export interface BoardStateSnapshot {
   phase: GamePhase;
-  roomCode: string;
   playerNames: string[];
   hostSeat: number;
   lang: LangMode;

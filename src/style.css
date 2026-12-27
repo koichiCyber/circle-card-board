@@ -1,3 +1,17 @@
+@font-face {
+  font-family: 'Inter';
+  src: url('/fonts/inter.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Playfair Display';
+  src: url('/fonts/playfair-display.woff2') format('woff2');
+  font-weight: 400 900;
+  font-display: swap;
+}
+
 :root {
   --bg: #050608;
   --panel: #0e1017;
@@ -845,5 +859,123 @@ select {
   #toast {
     top: 226px;
     width: 92vw;
+  }
+}
+
+/* Evidence Board and Notebook buttons */
+.hud-tools {
+  position: fixed;
+  left: 14px;
+  bottom: 12px;
+  display: flex;
+  gap: 8px;
+  z-index: 19;
+  pointer-events: auto;
+}
+
+/* The turn message sits above the buttons at the Evidence Board */
+.hud-root.is-board-pov .turnline {
+  bottom: 62px;
+}
+
+#boot {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+  font-size: 18px;
+  color: var(--gold);
+}
+
+.home input[type='text'] {
+  width: 100%;
+}
+
+/* Upright phones cannot fit a whole table */
+.hud-rotate {
+  display: none;
+}
+
+@media (orientation: portrait) and (max-width: 600px) {
+  .hud-rotate {
+    display: block;
+    align-self: center;
+    margin-bottom: 6px;
+    padding: 6px 12px;
+    border-radius: 10px;
+    background: var(--gold);
+    color: var(--ink);
+    font-weight: 700;
+  }
+}
+
+/* Phones held sideways */
+@media (max-height: 480px) {
+  .hud-root {
+    padding: 6px 10px;
+  }
+
+  .hud-brand-title {
+    display: none;
+  }
+
+  .hud-settings-btn {
+    margin-left: auto;
+  }
+
+  .home {
+    margin: 0 auto;
+  }
+
+  .home .panel {
+    padding: 12px 16px;
+  }
+
+  .case-intro {
+    font-size: 15px;
+    margin-bottom: 8px;
+  }
+
+  .hud-play-top {
+    position: fixed;
+    top: 6px;
+    left: 230px;
+    right: 130px;
+  }
+
+  .hist {
+    top: 52px;
+    bottom: auto;
+    right: 10px;
+    flex-direction: column;
+  }
+
+  #toast {
+    top: 84px;
+  }
+}
+
+/* Held sideways, the turn message goes beside the buttons, clear of Suggest */
+@media (max-height: 480px) and (orientation: landscape) {
+  .hud-root.is-board-pov .turnline {
+    left: 204px;
+    bottom: 12px;
+    padding: 6px 12px;
+    white-space: nowrap;
+    flex-wrap: nowrap;
+    width: max-content;
+    max-width: none;
+    font-size: 14px;
+  }
+}
+
+/* The open notebook fills the left side, so the buttons move right */
+@media (orientation: landscape) {
+  .hud-tools.is-notebook-open {
+    left: auto;
+    right: 14px;
   }
 }

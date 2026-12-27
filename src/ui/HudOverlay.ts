@@ -15,7 +15,6 @@ import { CASE_INTRO } from '../game/stories';
 
 export interface HudCallbacks {
   onCreateRoom: (hostName: string) => void;
-  onJoinRoom: (code: string, name: string) => void;
   onAddPlayer: (name: string) => void;
   onRemovePlayer: (seatIndex: number) => void;
   onUpdateSettings: (opts: {
@@ -58,11 +57,9 @@ export class HudOverlay {
   // Menu View
   private readonly menuViewEl: HTMLDivElement;
   private readonly menuNameInput: HTMLInputElement;
-  private readonly menuCodeInput: HTMLInputElement;
 
   // Lobby View
   private readonly lobbyViewEl: HTMLDivElement;
-  private readonly lobbyCodeEl: HTMLDivElement;
   private readonly lobbyPlayersHeaderEl: HTMLHeadingElement;
   private readonly lobbyStripEl: HTMLDivElement;
   private readonly lobbyAddInput: HTMLInputElement;
@@ -77,6 +74,8 @@ export class HudOverlay {
   private readonly turnlineEl: HTMLDivElement;
   private readonly cardPreviewEl: HTMLDivElement;
   private readonly chainEl: HTMLDivElement;
+  private readonly boardToolBtn: HTMLButtonElement;
+  private readonly notebookToolBtn: HTMLButtonElement;
   private readonly historyEl: HTMLElement;
   private readonly historyBtn: HTMLButtonElement;
   private readonly historyListEl: HTMLOListElement;
@@ -122,7 +121,6 @@ export class HudOverlay {
 
     this.statusPillEl = document.createElement('span');
     this.statusPillEl.className = 'pill is-hidden';
-    this.statusPillEl.textContent = 'Room ----';
 
     this.gunAmmoPillEl = document.createElement('span');
     this.gunAmmoPillEl.className = 'pill hud-gun-pill is-hidden';
@@ -151,9 +149,6 @@ export class HudOverlay {
     const menuPanel = document.createElement('div');
     menuPanel.className = 'panel';
 
-    const menuHeading = document.createElement('h3');
-    menuHeading.textContent = 'Join the Game';
-
     const caseIntro = document.createElement('p');
     caseIntro.className = 'case-intro';
     caseIntro.textContent = CASE_INTRO;
@@ -172,55 +167,23 @@ export class HudOverlay {
     createBtn.type = 'button';
     createBtn.className = 'btn hud-full-btn';
     createBtn.dataset.action = 'create-room';
-    createBtn.textContent = 'Create New Room';
+    createBtn.textContent = 'Play';
     createBtn.addEventListener('click', () => {
       this.callbacks.onCreateRoom(this.menuNameInput.value.trim() || 'Detective');
     });
 
-    const orLab = document.createElement('div');
-    orLab.className = 'lab';
-    orLab.style.marginTop = '14px';
-    orLab.textContent = 'OR ENTER A ROOM CODE';
+    const rulesBtn = document.createElement('button');
+    rulesBtn.type = 'button';
+    rulesBtn.className = 'btn sec hud-full-btn';
+    rulesBtn.textContent = 'How to Play';
+    rulesBtn.addEventListener('click', () => this.showRulesModal());
 
-    const joinRow = document.createElement('div');
-    joinRow.className = 'row';
-
-    this.menuCodeInput = document.createElement('input');
-    this.menuCodeInput.type = 'text';
-    this.menuCodeInput.placeholder = 'ABCD';
-    this.menuCodeInput.maxLength = 6;
-    this.menuCodeInput.style.flex = '1';
-    this.menuCodeInput.dataset.field = 'room-code';
-
-    const joinBtn = document.createElement('button');
-    joinBtn.type = 'button';
-    joinBtn.className = 'btn sec';
-    joinBtn.textContent = 'Join';
-    joinBtn.dataset.action = 'join-room';
-    joinBtn.addEventListener('click', () => {
-      this.callbacks.onJoinRoom(
-        this.menuCodeInput.value.trim().toUpperCase() || 'MANR',
-        this.menuNameInput.value.trim() || 'Guest',
-      );
-    });
-
-    joinRow.append(this.menuCodeInput, joinBtn);
-    menuPanel.append(caseIntro, menuHeading, nameLab, this.menuNameInput, createBtn, orLab, joinRow);
+    menuPanel.append(caseIntro, nameLab, this.menuNameInput, createBtn, rulesBtn);
     this.menuViewEl.appendChild(menuPanel);
 
     // 3. Lobby View
     this.lobbyViewEl = document.createElement('div');
     this.lobbyViewEl.className = 'wrap is-hidden';
-
-    const codePanel = document.createElement('div');
-    codePanel.className = 'panel hud-center-text';
-    const codeLabel = document.createElement('div');
-    codeLabel.className = 'lab';
-    codeLabel.textContent = 'ROOM CODE';
-    this.lobbyCodeEl = document.createElement('div');
-    this.lobbyCodeEl.className = 'big';
-    this.lobbyCodeEl.textContent = 'ABCD';
-    codePanel.append(codeLabel, this.lobbyCodeEl);
 
     const playersPanel = document.createElement('div');
     playersPanel.className = 'panel';
@@ -233,7 +196,7 @@ export class HudOverlay {
     addPlayerRow.className = 'row';
     this.lobbyAddInput = document.createElement('input');
     this.lobbyAddInput.type = 'text';
-    this.lobbyAddInput.placeholder = 'New AI / player name...';
+    this.lobbyAddInput.placeholder = 'Bot name (optional)';
     this.lobbyAddInput.style.flex = '1';
     this.lobbyAddBtn = document.createElement('button');
     this.lobbyAddBtn.type = 'button';
@@ -315,7 +278,7 @@ export class HudOverlay {
     startBtn.addEventListener('click', () => this.callbacks.onStartGame());
 
     settingsPanel.append(settingsHeading, modeRow, rolesRow, roundsRow, startBtn);
-    this.lobbyViewEl.append(codePanel, playersPanel, settingsPanel);
+    this.lobbyViewEl.append(playersPanel, settingsPanel);
 
     // 4. Play View (Minimal HUD; 3D table is Command Tray, Q opens 3D Notebook)
     this.playViewEl = document.createElement('div');
@@ -334,7 +297,11 @@ export class HudOverlay {
     this.chainEl = document.createElement('div');
     this.chainEl.className = 'chain is-hidden';
 
-    topHudGroup.append(this.turnlineEl, this.chainEl);
+    const rotateTip = document.createElement('div');
+    rotateTip.className = 'hud-rotate';
+    rotateTip.textContent = 'Turn your phone sideways to see the whole table';
+
+    topHudGroup.append(rotateTip, this.turnlineEl, this.chainEl);
 
     // Centered Disprove / Win floats
     const centerFloats = document.createElement('div');
@@ -391,7 +358,22 @@ export class HudOverlay {
     this.historyListEl.className = 'hist-list';
     this.historyEl.append(this.historyBtn, this.historyListEl);
 
-    this.playViewEl.append(topHudGroup, centerFloats, this.extraSuggestBtn, this.historyEl);
+    // Always on screen, so nothing depends on having a keyboard
+    const tools = document.createElement('nav');
+    tools.className = 'hud-tools';
+    this.boardToolBtn = document.createElement('button');
+    this.boardToolBtn.type = 'button';
+    this.boardToolBtn.className = 'pill hud-action-pill';
+    this.boardToolBtn.title = 'Press B';
+    this.boardToolBtn.addEventListener('click', () => this.callbacks.onTogglePov?.());
+    this.notebookToolBtn = document.createElement('button');
+    this.notebookToolBtn.type = 'button';
+    this.notebookToolBtn.className = 'pill hud-action-pill';
+    this.notebookToolBtn.title = 'Press Q';
+    this.notebookToolBtn.addEventListener('click', () => this.callbacks.onToggleNotebook?.());
+    tools.append(this.boardToolBtn, this.notebookToolBtn);
+
+    this.playViewEl.append(topHudGroup, centerFloats, this.extraSuggestBtn, this.historyEl, tools);
 
     // 5. Modal & Toast
     this.modalEl = document.createElement('div');
@@ -439,13 +421,11 @@ export class HudOverlay {
     this.lobbyViewEl.classList.toggle('is-hidden', snapshot.phase !== 'lobby');
     this.playViewEl.classList.toggle('is-hidden', snapshot.phase !== 'play');
 
-    this.statusPillEl.classList.toggle('is-hidden', snapshot.phase === 'menu');
+    this.statusPillEl.classList.toggle('is-hidden', snapshot.phase !== 'play');
     this.gunAmmoPillEl.classList.toggle('is-hidden', snapshot.phase !== 'play');
-    if (snapshot.phase === 'lobby') {
-      this.statusPillEl.textContent = `Room ${snapshot.roomCode || '----'}`;
-    } else if (snapshot.phase === 'play') {
+    if (snapshot.phase === 'play') {
       const modeLabel = snapshot.mode === 'team' ? 'Team' : 'Solo';
-      this.statusPillEl.textContent = `Room ${snapshot.roomCode || '----'} · R${snapshot.round}/${snapshot.maxRounds} · ${modeLabel}`;
+      this.statusPillEl.textContent = `Round ${snapshot.round} of ${snapshot.maxRounds} · ${modeLabel}`;
       this.gunAmmoPillEl.textContent = `🔫 ${snapshot.gunBulletsLeft}/3`;
       this.gunAmmoPillEl.classList.toggle('is-empty', snapshot.gunBulletsLeft <= 0);
     }
@@ -604,7 +584,6 @@ export class HudOverlay {
   }
 
   private renderLobby(snapshot: BoardStateSnapshot): void {
-    this.lobbyCodeEl.textContent = snapshot.roomCode || '----';
     this.lobbyPlayersHeaderEl.textContent = `Players (${snapshot.seatCount}/6)`;
 
     this.lobbyStripEl.innerHTML = '';
@@ -736,6 +715,9 @@ export class HudOverlay {
     }
 
     this.renderHistory(snapshot);
+    this.boardToolBtn.textContent = snapshot.povMode === 'board' ? 'Table' : 'Evidence';
+    this.notebookToolBtn.textContent = snapshot.notebookOpen ? 'Close Notebook' : 'Notebook';
+    this.notebookToolBtn.parentElement?.classList.toggle('is-notebook-open', snapshot.notebookOpen);
 
     // 3. No-Skip Clockwise Disprove Chain (.chain)
     if (pending) {
@@ -948,7 +930,7 @@ export class HudOverlay {
       const leaveBtn = document.createElement('button');
       leaveBtn.type = 'button';
       leaveBtn.className = 'btn red';
-      leaveBtn.textContent = 'Leave Room';
+      leaveBtn.textContent = 'Leave Game';
       leaveBtn.dataset.action = 'leave';
       leaveBtn.addEventListener('click', () => {
         this.closeModal();
@@ -988,11 +970,13 @@ export class HudOverlay {
     const body = document.createElement('div');
     body.style.margin = '10px 0 14px';
     body.innerHTML = `
-      <p><b>Evidence Board:</b> Click a Suspect, Weapon, and Location on the back-wall Evidence Board (press <b>B</b>), then click <b>SUGGEST</b> or <b>ACCUSE!</b></p>
-      <p><b>Who is who:</b> The people at the table are investigators. The six suspects are only on the cards, so nobody at the table is the killer. But one player may be the Accomplice, who secretly protects the killer.</p>
-      <p><b>Notebook:</b> Press <b>Q</b> (or open from <b>⚙ Settings</b>) to view your 3D Detective Notebook.</p>
-      <p><b>History:</b> Press <b>H</b> to see every suggestion: who asked, who had none (✗) and who showed a card (✓). The Accomplice can lie once, so one ✗ may be false.</p>
-      <p><b>Accuse:</b> Declare the exact 3 cards. Right = win! Wrong = eliminated (Detective gets 1 free retry).</p>
+      <p><b>Goal:</b> Three cards are sealed in the case file: one suspect, one weapon and one place. Be the first to name all three. The other cards are dealt out, so any card a player holds cannot be in the case file.</p>
+      <p><b>Your turn:</b> Open the <b>Evidence Board</b> (B), pick one card from each row and press <b>Suggest</b>. Going round the table, the first player who holds one of them must show you one. Then ring your bell to end your turn. You have 30 seconds.</p>
+      <p><b>Accuse:</b> When you are sure, pick the three cards and press <b>Accuse</b>. Right, and you win. Wrong, and you are out (the Detective gets one free retry).</p>
+      <p><b>The Accomplice:</b> The people at the table are investigators; the six suspects are only on the cards. But one player may be the Accomplice, who secretly protects the killer and can lie once about having no card.</p>
+      <p><b>Roles:</b> Everyone gets a secret role with its own power. Tap <b>Secret Role</b> on the table to read yours.</p>
+      <p><b>Revolver:</b> With four or more players it unlocks in round 5. Shoot the Accomplice to stop them. Miss, and you reveal a card and lose your turn; miss twice and you are out.</p>
+      <p><b>Keeping track:</b> The <b>Notebook</b> (Q) fills in what you know for certain, and you can add your own marks. <b>History</b> (H) lists every suggestion: who had none (✗) and who showed a card (✓).</p>
     `;
 
     const closeBtn = document.createElement('button');

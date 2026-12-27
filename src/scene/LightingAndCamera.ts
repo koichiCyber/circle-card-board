@@ -56,6 +56,7 @@ export class LightingAndCamera {
   private elapsedTime = 0;
   private shakeTimer = 0;
   private currentFov = 50;
+  private baseFov = 50;
 
   constructor(scene: THREE.Scene, domElement: HTMLElement, width: number, height: number) {
     this.domElement = domElement;
@@ -262,8 +263,8 @@ export class LightingAndCamera {
       0
     );
 
-    // Aim Mode FOV tunnel vision (50° -> 42°)
-    const targetFov = this.isAiming && this.povMode === 'table' ? 42 : 50;
+    // Aim Mode FOV tunnel vision (8° tighter)
+    const targetFov = this.isAiming && this.povMode === 'table' ? this.baseFov - 8 : this.baseFov;
     if (Math.abs(this.currentFov - targetFov) > 0.05) {
       this.currentFov += (targetFov - this.currentFov) * Math.min(1, clampedDt * 8);
       this.camera.fov = this.currentFov;
@@ -289,6 +290,8 @@ export class LightingAndCamera {
   public resize(width: number, height: number): void {
     if (width <= 0 || height <= 0) return;
     this.camera.aspect = width / height;
+    // Narrow screens look wider, or the players and the board would fall outside the picture
+    this.baseFov = THREE.MathUtils.clamp(50 * (1.6 / this.camera.aspect), 50, 82);
     this.camera.updateProjectionMatrix();
   }
 

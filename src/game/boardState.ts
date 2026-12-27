@@ -55,7 +55,6 @@ const CATEGORY_COLORS: Record<CardCategory, string> = {
   location: '#0d9488',
 };
 
-const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 const BOARD_SLOTS_PER_SEAT = 3;
 const TURN_TIME_MAX = 30;
 
@@ -84,14 +83,6 @@ function shuffleArray<T>(items: readonly T[]): T[] {
   return arr;
 }
 
-function generateRoomCode(): string {
-  let code = '';
-  for (let i = 0; i < 4; i++) {
-    code += ROOM_CHARS[Math.floor(Math.random() * ROOM_CHARS.length)];
-  }
-  return code;
-}
-
 function cardEn(cardKey: string): string {
   return MANOR_CARD_BY_KEY[cardKey]?.en ?? cardKey;
 }
@@ -106,7 +97,6 @@ export class BoardStateManager {
     this.timerPaused = paused;
   }
   private phase: GamePhase = 'menu';
-  private roomCode = '';
   /** The bots' order at the table, shuffled for each room. */
   private crew: string[] = shuffledCrew();
   private roomsOpened = 0;
@@ -591,7 +581,6 @@ export class BoardStateManager {
 
     return {
       phase: this.phase,
-      roomCode: this.roomCode,
       playerNames: [...this.playerNames],
       hostSeat: this.hostSeat,
       lang: this.lang,
@@ -659,7 +648,6 @@ export class BoardStateManager {
     const cleanHost = hostName.trim().slice(0, 16) || 'Detective';
     // The first room keeps the crew whose models already loaded behind the menu
     if (this.roomsOpened++ > 0) this.crew = shuffledCrew();
-    this.roomCode = generateRoomCode();
     this.hostSeat = 0;
     this.playerNames = [cleanHost, ...this.crew.slice(0, 3)];
     this.seatCount = this.playerNames.length;
@@ -667,25 +655,6 @@ export class BoardStateManager {
     this.rolesOn = this.seatCount >= 3;
     this.mode = 'team';
     this.maxRounds = 8;
-    this.phase = 'lobby';
-    this.slots = this.generateCircularSlots(this.seatCount);
-    this.cards = [];
-    this.notify();
-  }
-
-  public joinRoom(code: string, name: string): void {
-    const cleanCode =
-      code
-        .toUpperCase()
-        .replace(/[^A-Z]/g, '')
-        .slice(0, 4) || generateRoomCode();
-    const cleanName = name.trim().slice(0, 16) || 'Guest';
-    this.roomCode = cleanCode;
-    this.hostSeat = 0;
-    this.playerNames = ['Host', cleanName, ...this.crew.slice(0, 2)];
-    this.seatCount = this.playerNames.length;
-    this.rolesSetting = true;
-    this.rolesOn = this.seatCount >= 3;
     this.phase = 'lobby';
     this.slots = this.generateCircularSlots(this.seatCount);
     this.cards = [];
@@ -763,7 +732,6 @@ export class BoardStateManager {
     this.clearAiTimer();
     this.clearTurnTimer();
     this.phase = 'menu';
-    this.roomCode = '';
     this.pending = null;
     this.cards = [];
     this.lastAnimation = null;

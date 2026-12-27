@@ -71,7 +71,7 @@ export class BoardScene {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, matchMedia('(pointer: coarse)').matches ? 1.5 : 2));
     this.renderer.setSize(width, height, true);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -110,6 +110,7 @@ export class BoardScene {
     this.scene.add(this.cardGroup);
 
     this.bindEvents();
+    this.handleResize();
     this.startLoop();
   }
 
@@ -133,6 +134,7 @@ export class BoardScene {
     if (width <= 0 || height <= 0) return;
 
     this.lightingAndCamera.resize(width, height);
+    this.seatBells.setCompact(height < 480);
     this.renderer.setSize(width, height, true);
   };
 

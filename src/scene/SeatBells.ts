@@ -165,8 +165,7 @@ export class SeatBells {
       new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false, fog: false })
     );
     label.center.set(0.5, 0);
-    const width = own ? 0.62 : 0.92;
-    label.scale.set(width, (width * LABEL_H) / LABEL_W, 1);
+    this.sizeLabel(label, seat);
     label.position.y = own ? 0.3 : 0.22;
     label.raycast = () => {};
     group.add(label);
@@ -258,6 +257,17 @@ export class SeatBells {
     ctx.fillText(note, LABEL_W / 2, 148, LABEL_W - 30);
     ctx.globalAlpha = 1;
     b.texture.needsUpdate = true;
+  }
+
+  /** Bigger name tags for small screens. */
+  public setCompact(compact: boolean): void {
+    this.bellsGroup.userData.tagScale = compact ? 1.45 : 1;
+    for (const b of this.bells) this.sizeLabel(b.label, b.seat);
+  }
+
+  private sizeLabel(label: THREE.Sprite, seat: SeatId): void {
+    const width = (seat === 0 ? 0.62 : 0.92) * (this.bellsGroup.userData.tagScale ?? 1);
+    label.scale.set(width, (width * LABEL_H) / LABEL_W, 1);
   }
 
   /** At the Evidence Board the tags and the beam would stand in front of the tiles. */
