@@ -1,3 +1,5 @@
+import type { OnlineInfo } from './net/protocol';
+
 export type SeatId = number;
 
 export type ZoneType = 'hand' | 'board_slot' | 'center' | 'deck' | 'discard';
@@ -244,9 +246,13 @@ export type TableAnimationEvent =
     };
 
 export interface BoardStateSnapshot {
+  /** Set only while playing on the server. */
+  online?: OnlineInfo;
   phase: GamePhase;
   playerNames: string[];
   hostSeat: number;
+  /** Seats played by bots right now. */
+  botSeats: number[];
   lang: LangMode;
   history: HistoryEntry[];
   /** Player-made notebook marks, keyed by notebookMarkKey(cardKey, columnSeat). */

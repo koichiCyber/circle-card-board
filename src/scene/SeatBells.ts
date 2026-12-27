@@ -207,7 +207,7 @@ export class SeatBells {
       const missed = !out && (snapshot.misfiresBySeat?.[b.seat] ?? 0) > 0;
       const note = out
         ? 'Out'
-        : `${cards} ${cards === 1 ? 'card' : 'cards'}${missed ? ', 1 misfire' : ''}`;
+        : `${snapshot.online && snapshot.botSeats.includes(b.seat) ? 'Bot, ' : ''}${cards} ${cards === 1 ? 'card' : 'cards'}${missed ? ', 1 misfire' : ''}`;
       this.drawLabel(b, name, note, isActive ? this.timeLeft : null, low, out);
     }
   }

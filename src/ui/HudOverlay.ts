@@ -12,8 +12,18 @@ import {
   type ManorCardDef,
 } from '../types';
 import { CASE_INTRO } from '../game/stories';
+import type { OnlineGame } from '../net/OnlineGame';
+import { CODE_PATTERN, NAME_MAX } from '../net/protocol';
+import { OnlinePanel } from './OnlinePanel';
 
 export interface HudCallbacks {
+  /** Null while no game server is set up. */
+  online: {
+    find: (name: string) => void;
+    create: (name: string) => void;
+    join: (code: string, name: string) => void;
+    game: OnlineGame;
+  } | null;
   onCreateRoom: (hostName: string) => void;
   onAddPlayer: (name: string) => void;
   onRemovePlayer: (seatIndex: number) => void;
@@ -43,6 +53,16 @@ export interface HudCallbacks {
   isMuted?: () => boolean;
   onToggleMute?: () => boolean;
   onCancelGunAim?: () => void;
+}
+
+const NAME_KEY = 'manor-name';
+
+function savedName(): string {
+  try {
+    return localStorage.getItem(NAME_KEY) || 'Detective';
+  } catch {
+    return 'Detective';
+  }
 }
 
 export class HudOverlay {
@@ -91,6 +111,16 @@ export class HudOverlay {
 
   // Single small Extra Suggest pill (only for Innocent role when unused)
   private readonly extraSuggestBtn: HTMLButtonElement;
+
+  // Online play
+  private readonly onlinePanel: OnlinePanel | null;
+  private readonly codeInput: HTMLInputElement;
+  private readonly onlineBarEl: HTMLDivElement;
+  private readonly onlineBarText: HTMLSpanElement;
+  private readonly imBackBtn: HTMLButtonElement;
+  private readonly lieBtn: HTMLButtonElement;
+  private readonly newCaseBtn: HTMLButtonElement;
+  private readonly toLobbyBtn: HTMLButtonElement;
 
   // Modal & Toast
   private readonly modalEl: HTMLDivElement;
@@ -160,17 +190,59 @@ export class HudOverlay {
     this.menuNameInput = document.createElement('input');
     this.menuNameInput.type = 'text';
     this.menuNameInput.placeholder = 'Detective Name';
-    this.menuNameInput.value = 'Detective';
+    this.menuNameInput.value = savedName();
+    this.menuNameInput.maxLength = NAME_MAX;
     this.menuNameInput.dataset.field = 'player-name';
 
     const createBtn = document.createElement('button');
     createBtn.type = 'button';
     createBtn.className = 'btn hud-full-btn';
     createBtn.dataset.action = 'create-room';
-    createBtn.textContent = 'Play';
-    createBtn.addEventListener('click', () => {
-      this.callbacks.onCreateRoom(this.menuNameInput.value.trim() || 'Detective');
-    });
+    createBtn.textContent = callbacks.online ? 'Play Solo' : 'Play';
+    createBtn.addEventListener('click', () => this.callbacks.onCreateRoom(this.takeName()));
+
+    const online = callbacks.online;
+    const onlineBox = document.createElement('div');
+    onlineBox.className = 'menu-online';
+    this.codeInput = document.createElement('input');
+    if (online) {
+      const menuButton = (text: string, action: string, onClick: () => void) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'btn sec';
+        b.textContent = text;
+        b.dataset.action = action;
+        b.addEventListener('click', onClick);
+        return b;
+      };
+      const joinByCode = () => {
+        const code = this.codeInput.value.trim().toUpperCase();
+        if (CODE_PATTERN.test(code)) online.join(code, this.takeName());
+        else this.pushToast('A table code has five letters.');
+      };
+      this.codeInput.type = 'text';
+      this.codeInput.placeholder = 'Table code';
+      this.codeInput.setAttribute('aria-label', 'Table code');
+      this.codeInput.maxLength = 5;
+      this.codeInput.autocomplete = 'off';
+      this.codeInput.dataset.field = 'code';
+      this.codeInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') joinByCode();
+      });
+      onlineBox.append(
+        menuButton('Find a Game', 'find-game', () => online.find(this.takeName())),
+        menuButton('Play with Friends', 'friends', () => online.create(this.takeName())),
+        this.codeInput,
+        menuButton('Join', 'join-code', joinByCode)
+      );
+    }
+    this.onlinePanel = online
+      ? new OnlinePanel({
+          setOptions: (o) => online.game.setOptions(o),
+          start: () => online.game.start(),
+          leave: () => this.callbacks.onLeave(),
+        })
+      : null;
 
     const rulesBtn = document.createElement('button');
     rulesBtn.type = 'button';
@@ -178,7 +250,7 @@ export class HudOverlay {
     rulesBtn.textContent = 'How to Play';
     rulesBtn.addEventListener('click', () => this.showRulesModal());
 
-    menuPanel.append(caseIntro, nameLab, this.menuNameInput, createBtn, rulesBtn);
+    menuPanel.append(caseIntro, nameLab, this.menuNameInput, createBtn, onlineBox, rulesBtn);
     this.menuViewEl.appendChild(menuPanel);
 
     // 3. Lobby View
@@ -319,17 +391,23 @@ export class HudOverlay {
     this.winTextEl = document.createElement('div');
     const winBtns = document.createElement('div');
     winBtns.className = 'row';
-    const newCaseBtn = document.createElement('button');
+    const newCaseBtn = (this.newCaseBtn = document.createElement('button'));
     newCaseBtn.type = 'button';
     newCaseBtn.className = 'btn sec';
     newCaseBtn.textContent = 'New Case';
     newCaseBtn.dataset.action = 'new-case';
-    newCaseBtn.addEventListener('click', () => this.callbacks.onReset());
-    const toLobbyBtn = document.createElement('button');
+    newCaseBtn.addEventListener('click', () => {
+      if (this.latestSnapshot?.online) online?.game.playAgain();
+      else this.callbacks.onReset();
+    });
+    const toLobbyBtn = (this.toLobbyBtn = document.createElement('button'));
     toLobbyBtn.type = 'button';
     toLobbyBtn.className = 'btn sec';
     toLobbyBtn.textContent = 'Lobby';
-    toLobbyBtn.addEventListener('click', () => this.callbacks.onBackToLobby());
+    toLobbyBtn.addEventListener('click', () => {
+      if (this.latestSnapshot?.online) this.callbacks.onLeave();
+      else this.callbacks.onBackToLobby();
+    });
     winBtns.append(newCaseBtn, toLobbyBtn);
     this.winFloatEl.append(this.winTextEl, winBtns);
 
@@ -373,7 +451,29 @@ export class HudOverlay {
     this.notebookToolBtn.addEventListener('click', () => this.callbacks.onToggleNotebook?.());
     tools.append(this.boardToolBtn, this.notebookToolBtn);
 
-    this.playViewEl.append(topHudGroup, centerFloats, this.extraSuggestBtn, this.historyEl, tools);
+    // Only online: the lie is chosen ahead, and a bot may be sitting in for you
+    this.lieBtn = document.createElement('button');
+    this.lieBtn.type = 'button';
+    this.lieBtn.className = 'pill hud-action-pill hud-lie is-hidden';
+    this.lieBtn.dataset.action = 'arm-lie';
+    this.lieBtn.addEventListener('click', () =>
+      online?.game.armLie(!this.latestSnapshot?.online?.me?.lieArmed)
+    );
+    tools.append(this.lieBtn);
+
+    this.onlineBarEl = document.createElement('div');
+    this.onlineBarEl.className = 'online-bar is-hidden';
+    this.onlineBarEl.setAttribute('role', 'status');
+    this.onlineBarText = document.createElement('span');
+    this.imBackBtn = document.createElement('button');
+    this.imBackBtn.type = 'button';
+    this.imBackBtn.className = 'btn';
+    this.imBackBtn.textContent = "I'm back";
+    this.imBackBtn.dataset.action = 'im-back';
+    this.imBackBtn.addEventListener('click', () => online?.game.imBack());
+    this.onlineBarEl.append(this.onlineBarText, this.imBackBtn);
+
+    this.playViewEl.append(this.onlineBarEl, topHudGroup, centerFloats, this.extraSuggestBtn, this.historyEl, tools);
 
     // 5. Modal & Toast
     this.modalEl = document.createElement('div');
@@ -386,6 +486,7 @@ export class HudOverlay {
       topBar,
       this.menuViewEl,
       this.lobbyViewEl,
+      ...(this.onlinePanel ? [this.onlinePanel.root] : []),
       this.playViewEl,
       this.modalEl,
       this.toastEl,
@@ -418,19 +519,20 @@ export class HudOverlay {
     this.root.classList.toggle('is-aiming', isPlaying && Boolean(snapshot.gunAiming));
     this.root.classList.toggle('is-danger', isDanger);
     this.menuViewEl.classList.toggle('is-hidden', snapshot.phase !== 'menu');
-    this.lobbyViewEl.classList.toggle('is-hidden', snapshot.phase !== 'lobby');
+    this.lobbyViewEl.classList.toggle('is-hidden', snapshot.phase !== 'lobby' || Boolean(snapshot.online));
+    this.onlinePanel?.update(snapshot.online);
     this.playViewEl.classList.toggle('is-hidden', snapshot.phase !== 'play');
 
     this.statusPillEl.classList.toggle('is-hidden', snapshot.phase !== 'play');
     this.gunAmmoPillEl.classList.toggle('is-hidden', snapshot.phase !== 'play');
     if (snapshot.phase === 'play') {
-      const modeLabel = snapshot.mode === 'team' ? 'Team' : 'Solo';
+      const modeLabel = snapshot.mode === 'team' ? 'Team' : 'Free-for-all';
       this.statusPillEl.textContent = `Round ${snapshot.round} of ${snapshot.maxRounds} · ${modeLabel}`;
       this.gunAmmoPillEl.textContent = `🔫 ${snapshot.gunBulletsLeft}/3`;
       this.gunAmmoPillEl.classList.toggle('is-empty', snapshot.gunBulletsLeft <= 0);
     }
 
-    if (snapshot.phase === 'lobby') {
+    if (snapshot.phase === 'lobby' && !snapshot.online) {
       this.renderLobby(snapshot);
     } else if (snapshot.phase === 'play') {
       this.renderPlay(snapshot);
@@ -439,7 +541,11 @@ export class HudOverlay {
     if (this.lastPhase !== 'play' && snapshot.phase === 'play' && snapshot.rolesOn) {
       this.showRoleModal();
     }
+    // The open window is rebuilt only when it must change, or a click could miss its button
+    const phaseChanged = this.lastPhase !== snapshot.phase;
     this.lastPhase = snapshot.phase;
+    if (!phaseChanged) return;
+    if (snapshot.phase !== 'play' && this.openModalKind === 'role') this.closeModal();
 
     if (this.openModalKind === 'role') {
       this.showRoleModal();
@@ -583,6 +689,50 @@ export class HudOverlay {
     this.root.remove();
   }
 
+  /** The name typed in the menu, kept for next time. */
+  private takeName(): string {
+    const name = this.menuNameInput.value.trim() || 'Detective';
+    try {
+      localStorage.setItem(NAME_KEY, name);
+    } catch {
+      // Private windows may refuse
+    }
+    return name;
+  }
+
+  /** Someone opened a friend's link: the code is filled in, only the name is missing. */
+  public offerTable(code: string): void {
+    this.codeInput.value = code;
+    this.menuNameInput.focus();
+    this.menuNameInput.select();
+  }
+
+  public showMessage(text: string): void {
+    this.pushToast(text);
+  }
+
+  private renderOnline(snapshot: BoardStateSnapshot): void {
+    const { online } = snapshot;
+    const me = online?.me;
+    this.newCaseBtn.textContent = online ? 'Play Again' : 'New Case';
+    this.toLobbyBtn.textContent = online ? 'Leave' : 'Lobby';
+
+    const playing = snapshot.gameStatus === 'playing';
+    const botPlays = Boolean(me?.botPlaysForYou) && playing;
+    this.onlineBarEl.classList.toggle('is-hidden', !online?.reconnecting && !botPlays);
+    this.onlineBarText.textContent = online?.reconnecting
+      ? 'Connection lost. Reconnecting…'
+      : 'You missed two turns, so a bot is playing for you.';
+    this.imBackBtn.classList.toggle('is-hidden', Boolean(online?.reconnecting));
+
+    this.lieBtn.classList.toggle('is-hidden', !me?.canLie || !playing);
+    this.lieBtn.classList.toggle('is-on', Boolean(me?.lieArmed));
+    this.lieBtn.setAttribute('aria-pressed', String(Boolean(me?.lieArmed)));
+    this.lieBtn.textContent = me?.lieArmed ? 'Lying next time' : 'Lie next time';
+    this.lieBtn.title =
+      'The next time you are asked for a card you hold, the table hears that you have none. Once a game.';
+  }
+
   private renderLobby(snapshot: BoardStateSnapshot): void {
     this.lobbyPlayersHeaderEl.textContent = `Players (${snapshot.seatCount}/6)`;
 
@@ -714,6 +864,7 @@ export class HudOverlay {
       this.pushToast(snapshot.lastClueMessage);
     }
 
+    this.renderOnline(snapshot);
     this.renderHistory(snapshot);
     this.boardToolBtn.textContent = snapshot.povMode === 'board' ? 'Table' : 'Evidence';
     this.notebookToolBtn.textContent = snapshot.notebookOpen ? 'Close Notebook' : 'Notebook';
@@ -782,7 +933,11 @@ export class HudOverlay {
     if (pending && pending.disprover === localSeat) {
       this.disproveFloatEl.classList.remove('is-hidden');
       this.disproveFloatEl.classList.add('next-step');
-      this.disproveTitleEl.textContent = 'Click a highlighted card in your hand to reveal';
+      const left = snapshot.online?.me?.answerTimeLeft;
+      this.disproveTitleEl.textContent =
+        typeof left === 'number'
+          ? `Click a highlighted card in your hand to reveal (${left}s)`
+          : 'Click a highlighted card in your hand to reveal';
       this.disproveActionsEl.innerHTML = '';
 
       if (pending.canLie) {
@@ -977,6 +1132,7 @@ export class HudOverlay {
       <p><b>Roles:</b> Everyone gets a secret role with its own power. Tap <b>Secret Role</b> on the table to read yours.</p>
       <p><b>Revolver:</b> With four or more players it unlocks in round 5. Shoot the Accomplice to stop them. Miss, and you reveal a card and lose your turn; miss twice and you are out.</p>
       <p><b>Keeping track:</b> The <b>Notebook</b> (Q) fills in what you know for certain, and you can add your own marks. <b>History</b> (H) lists every suggestion: who had none (✗) and who showed a card (✓).</p>
+      ${this.callbacks.online ? `<p><b>Online:</b> The clock never stops. You have 12 seconds to show a card before one is shown for you, and a bot takes over if you miss two turns. The Accomplice decides to lie ahead of time with <b>Lie next time</b>.</p>` : ''}
     `;
 
     const closeBtn = document.createElement('button');

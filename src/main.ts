@@ -5,8 +5,15 @@ import { BoardStateManager } from './game/boardState';
 import { getActionBlock } from './game/evidence';
 import { BoardScene } from './scene/BoardScene';
 import { CardManager } from './scene/CardManager';
-import type { CardCategory, GameMode, LangMode } from './types';
+import type { BoardStateSnapshot, CardCategory, GameMode, LangMode } from './types';
+import { hasSeatAt, ONLINE_AVAILABLE, OnlineGame, type GameDriver } from './net/OnlineGame';
+import { CODE_PATTERN } from './net/protocol';
 import { HudOverlay } from './ui/HudOverlay';
+
+/** The address bar holds the table, so reloading or sharing the page leads back to it. */
+function setTableInUrl(code: string | null): void {
+  history.replaceState(null, '', code ? `?table=${code}` : location.pathname);
+}
 
 function bootstrap(): void {
   const app = document.getElementById('app');
@@ -24,14 +31,29 @@ function bootstrap(): void {
   sceneContainer.style.height = '100%';
   app.appendChild(sceneContainer);
 
-  const stateManager = new BoardStateManager(4, 'team');
+  const solo = new BoardStateManager(4, 'team');
+  /** Whichever game is on the table: solo, or the one on the server. */
+  let game: GameDriver = solo;
+  const online = new OnlineGame(
+    (message) => {
+      game = solo;
+      setTableInUrl(null);
+      solo.leaveToMenu();
+      if (message) hud.showMessage(message);
+    },
+    (code) => setTableInUrl(code)
+  );
+  const goOnline = (join: () => void) => {
+    game = online;
+    join();
+  };
   const boardScene = new BoardScene(sceneContainer);
   const cardManager = new CardManager(boardScene.getCardGroup());
   const soundEngine = new SoundEngine();
   let lastAnimId = 0;
   let modalOpen = false;
   // The clock stops while a window is open or the player is in another tab
-  const syncTimerPause = () => stateManager.setTimerPaused(modalOpen || document.hidden);
+  const syncTimerPause = () => solo.setTimerPaused(modalOpen || document.hidden);
   document.addEventListener('visibilitychange', syncTimerPause);
   let prevPhase: string | null = null;
   let prevActiveSeat: number | null = null;
@@ -44,81 +66,90 @@ function bootstrap(): void {
   window.addEventListener('keydown', unlockAudio, { once: true });
 
   const lockSeatZeroCamera = () => {
-    boardScene.setCameraPreset('seat', stateManager.localSeat);
+    boardScene.setCameraPreset('seat', game.localSeat);
   };
 
   lockSeatZeroCamera();
 
   const hud = new HudOverlay(app, {
+    online: ONLINE_AVAILABLE
+      ? {
+          find: (name) => goOnline(() => void online.find(name)),
+          create: (name) => goOnline(() => void online.createTable(name)),
+          join: (code, name) => goOnline(() => online.joinTable(code, name)),
+          game: online,
+        }
+      : null,
     onCreateRoom: (hostName: string) => {
-      stateManager.createRoom(hostName);
+      solo.createRoom(hostName);
     },
     onAddPlayer: (name: string) => {
-      stateManager.addLobbyPlayer(name);
+      solo.addLobbyPlayer(name);
     },
     onRemovePlayer: (seatIndex: number) => {
-      stateManager.removeLobbyPlayer(seatIndex);
+      solo.removeLobbyPlayer(seatIndex);
     },
     onUpdateSettings: (opts: {
       mode?: GameMode;
       rolesOn?: boolean;
       maxRounds?: number;
     }) => {
-      stateManager.updateSettings(opts);
+      solo.updateSettings(opts);
     },
     onStartGame: () => {
-      stateManager.startGame();
+      solo.startGame();
       lockSeatZeroCamera();
     },
     onBackToLobby: () => {
-      stateManager.backToLobby();
+      solo.backToLobby();
     },
     onLeave: () => {
-      stateManager.leaveToMenu();
+      if (game === online) online.leave();
+      else solo.leaveToMenu();
     },
     onSetLang: (lang: LangMode) => {
-      stateManager.setLang(lang);
+      solo.setLang(lang);
     },
     onToggleNotebook: () => {
       soundEngine.playCardSnap();
-      stateManager.toggleNotebook();
+      game.toggleNotebook();
     },
     onTogglePov: () => {
       soundEngine.playCardSnap();
-      stateManager.togglePovMode();
+      game.togglePovMode();
     },
     onSuggest: (s: string, w: string, l: string) => {
-      stateManager.suggest(s, w, l);
+      game.suggest(s, w, l);
     },
     onAccuse: (s: string, w: string, l: string) => {
-      stateManager.accuse(s, w, l);
+      game.accuse(s, w, l);
     },
     onDisprove: (cardKey: string) => {
-      stateManager.disproveWithCard(cardKey);
+      game.disproveWithCard(cardKey);
     },
     onWithhold: () => {
-      stateManager.withholdAsAccomplice();
+      game.withholdAsAccomplice();
     },
     onUsePower: (targetSeat?: number, cat?: CardCategory) => {
       soundEngine.playPower();
-      stateManager.useRolePower(targetSeat, cat);
+      game.useRolePower(targetSeat, cat);
     },
     onFlip: () => {
-      stateManager.flipSelectedCard();
+      game.flipSelectedCard();
     },
     onEndTurn: () => {
-      stateManager.endTurn();
+      game.endTurn();
     },
     onReset: () => {
-      stateManager.resetBoard();
+      solo.resetBoard();
       lockSeatZeroCamera();
     },
     onSeatCountChange: (seatCount: number) => {
-      stateManager.resetBoard(seatCount);
+      solo.resetBoard(seatCount);
       lockSeatZeroCamera();
     },
     onModeChange: (mode: GameMode) => {
-      stateManager.setGameMode(mode);
+      solo.setGameMode(mode);
       lockSeatZeroCamera();
     },
     onCameraPreset: () => {
@@ -144,7 +175,7 @@ function bootstrap(): void {
     cardManager.setHoveredCard(cardId);
 
     // Large readable copy, only for cards this player is allowed to see.
-    const snapshot = stateManager.getSnapshot();
+    const snapshot = game.getSnapshot();
     const isOwn =
       cardId !== null &&
       snapshot.cards.some((c) => c.id === cardId && c.ownerSeat === snapshot.localSeat);
@@ -152,7 +183,7 @@ function bootstrap(): void {
   });
 
   boardScene.onCardClick((cardId) => {
-    const snapshot = stateManager.getSnapshot();
+    const snapshot = game.getSnapshot();
     if (snapshot.phase !== 'play') return;
     const clickedCard = snapshot.cards.find((c) => c.id === cardId);
     if (!clickedCard || clickedCard.isSecretTarget) {
@@ -167,22 +198,22 @@ function bootstrap(): void {
       snapshot.pending.disprover === snapshot.localSeat &&
       snapshot.pending.matchCardKeys.includes(clickedCard.cardKey)
     ) {
-      stateManager.disproveWithCard(clickedCard.cardKey);
+      game.disproveWithCard(clickedCard.cardKey);
       return;
     }
     lastClickedCard = { cardId, time: performance.now() };
-    stateManager.selectCard(cardId);
+    game.selectCard(cardId);
   });
 
   boardScene.onEmptyClick(() => {
-    const snapshot = stateManager.getSnapshot();
+    const snapshot = game.getSnapshot();
     if (snapshot.phase !== 'play') return;
     if (snapshot.notebookOpen) {
-      stateManager.toggleNotebook();
+      game.toggleNotebook();
       return;
     }
     if (snapshot.selectedCardId !== null) {
-      stateManager.selectCard(null);
+      game.selectCard(null);
     }
   });
 
@@ -192,43 +223,43 @@ function bootstrap(): void {
 
   boardScene.onHypothesisPick((cat, cardKey) => {
     soundEngine.playPin();
-    stateManager.pickHypothesisCard(cat, cardKey);
+    game.pickHypothesisCard(cat, cardKey);
   });
 
   boardScene.onEvidenceBoardClick(() => {
-    stateManager.setPovMode('board');
+    game.setPovMode('board');
   });
 
   boardScene.onBoardAction((action) => {
-    const snapshot = stateManager.getSnapshot();
+    const snapshot = game.getSnapshot();
     if (snapshot.phase !== 'play') return;
     if (action === 'back') {
-      stateManager.setPovMode('table');
+      game.setPovMode('table');
       return;
     }
     if (getActionBlock(snapshot, action)) return;
     const { s, w, l } = snapshot.selectedHypothesis;
     if (!s || !w || !l) return;
     if (action === 'suggest') {
-      stateManager.suggest(s, w, l);
+      game.suggest(s, w, l);
     } else if (action === 'accuse') {
-      stateManager.accuse(s, w, l);
+      game.accuse(s, w, l);
     }
   });
 
   boardScene.onNotebookCellClick((cardKey, seat) => {
     soundEngine.playPin();
-    stateManager.cycleNotebookMark(cardKey, seat);
+    game.cycleNotebookMark(cardKey, seat);
   });
 
   boardScene.onNotebookOutsideClick(() => {
-    if (stateManager.getSnapshot().notebookOpen) {
-      stateManager.toggleNotebook();
+    if (game.getSnapshot().notebookOpen) {
+      game.toggleNotebook();
     }
   });
 
   boardScene.onTurnBellClick(() => {
-    const snap = stateManager.getSnapshot();
+    const snap = game.getSnapshot();
     if (
       snap.phase !== 'play' ||
       snap.gameStatus !== 'playing' ||
@@ -238,25 +269,25 @@ function bootstrap(): void {
       return;
     }
     soundEngine.playTurnBell();
-    stateManager.endTurn();
+    game.endTurn();
   });
 
   boardScene.onRolePlaqueClick(() => {
-    const snap = stateManager.getSnapshot();
+    const snap = game.getSnapshot();
     if (snap.phase !== 'play') return;
     soundEngine.playCardSnap();
     hud.openRoleModal();
   });
 
   boardScene.onCenterGunClick(() => {
-    const toggled = stateManager.toggleGunAim();
-    if (toggled && stateManager.getSnapshot().gunAiming) {
+    const toggled = game.toggleGunAim();
+    if (toggled && game.getSnapshot().gunAiming) {
       soundEngine.playCockHammer();
     }
   });
 
   boardScene.onPlayerClick((seatIndex) => {
-    const snap = stateManager.getSnapshot();
+    const snap = game.getSnapshot();
     if (
       snap.phase !== 'play' ||
       snap.gameStatus !== 'playing' ||
@@ -267,7 +298,7 @@ function bootstrap(): void {
       return;
     }
     if (snap.gunAiming) {
-      stateManager.shootPlayer(seatIndex);
+      game.shootPlayer(seatIndex);
       return;
     }
     if (!snap.rolesOn) {
@@ -277,7 +308,7 @@ function bootstrap(): void {
     const usage = snap.usedBySeat[snap.localSeat];
     if (role === 'police' && !usage?.power && !snap.eliminatedSeats.includes(seatIndex)) {
       soundEngine.playPower();
-      stateManager.useRolePower(seatIndex);
+      game.useRolePower(seatIndex);
     } else if (
       (role === 'detective' && usage?.lastRound !== snap.round) ||
       (role === 'reporter' && !usage?.power)
@@ -293,19 +324,19 @@ function bootstrap(): void {
       return;
     }
     if (event.key === 'q' || event.key === 'Q') {
-      stateManager.toggleNotebook();
+      game.toggleNotebook();
     } else if (event.key === 'b' || event.key === 'B') {
-      stateManager.togglePovMode();
+      game.togglePovMode();
     } else if (event.key === 'h' || event.key === 'H') {
       hud.toggleHistory();
     } else if (event.key === 'Escape') {
-      const snap = stateManager.getSnapshot();
+      const snap = game.getSnapshot();
       if (snap.gunAiming) {
-        stateManager.toggleGunAim();
+        game.toggleGunAim();
       } else if (snap.notebookOpen) {
-        stateManager.toggleNotebook();
+        game.toggleNotebook();
       } else if (snap.povMode === 'board') {
-        stateManager.setPovMode('table');
+        game.setPovMode('table');
       }
     }
   };
@@ -314,7 +345,7 @@ function bootstrap(): void {
   const dblClickRaycaster = new THREE.Raycaster();
   const dblClickNdc = new THREE.Vector2();
   const handleDblClick = (event: MouseEvent) => {
-    const snapshot = stateManager.getSnapshot();
+    const snapshot = game.getSnapshot();
     if (
       snapshot.phase !== 'play' ||
       !snapshot.pending ||
@@ -346,12 +377,12 @@ function bootstrap(): void {
       card.ownerSeat === snapshot.localSeat &&
       snapshot.pending.matchCardKeys.includes(card.cardKey)
     ) {
-      stateManager.disproveWithCard(card.cardKey);
+      game.disproveWithCard(card.cardKey);
     }
   };
   sceneContainer.addEventListener('dblclick', handleDblClick);
 
-  stateManager.subscribe((snapshot) => {
+  const draw = (snapshot: BoardStateSnapshot): void => {
     const isPlaying = snapshot.phase === 'play';
     const highlightCardKeys =
       isPlaying && snapshot.pending && snapshot.pending.disprover === snapshot.localSeat
@@ -432,7 +463,21 @@ function bootstrap(): void {
         snapshot.turnTimeLeft <= 8);
     soundEngine.updateTension(inActivePlay, highTension);
     hud.update(snapshot);
+  };
+  solo.subscribe((snapshot) => {
+    if (game === solo) draw(snapshot);
   });
+  online.subscribe((snapshot) => {
+    if (game === online) draw(snapshot);
+  });
+
+  const invited = new URLSearchParams(location.search).get('table')?.toUpperCase() ?? '';
+  if (ONLINE_AVAILABLE && CODE_PATTERN.test(invited)) {
+    // Your own seat is waiting after a reload; a friend's link still needs a name
+    if (hasSeatAt(invited)) goOnline(() => online.joinTable(invited, 'Detective'));
+    else hud.offerTable(invited);
+  }
+
 
 }
 
