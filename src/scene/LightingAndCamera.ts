@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { CameraPreset, SeatId } from '../types';
+import { CAMERA_RADIUS } from './tableLayout';
 
 export type PovCameraMode = 'table' | 'board';
 
@@ -13,8 +14,8 @@ const BOARD_MIN_PITCH = -0.35;
 const BOARD_MAX_PITCH = 0.35;
 const BOARD_DEFAULT_PITCH = 0.0;
 
-const POV_RADIUS = 3.05;
-const EYE_HEIGHT = 1.92;
+const POV_RADIUS = CAMERA_RADIUS;
+const EYE_HEIGHT = 1.8;
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -44,6 +45,18 @@ export class LightingAndCamera {
 
   private isDragging = false;
   private lastPointer = { x: 0, y: 0 };
+
+  private overheadSpot: THREE.SpotLight | null = null;
+  private rimLight: THREE.DirectionalLight | null = null;
+  private hemiLight: THREE.HemisphereLight | null = null;
+  private ambientLight: THREE.AmbientLight | null = null;
+
+  private isAiming = false;
+  private isUrgent = false;
+  private elapsedTime = 0;
+  private shakeTimer = 0;
+  private currentFov = 50;
+  private baseFov = 50;
 
   constructor(scene: THREE.Scene, domElement: HTMLElement, width: number, height: number) {
     this.domElement = domElement;
@@ -94,21 +107,23 @@ export class LightingAndCamera {
   };
 
   private setupLighting(scene: THREE.Scene): void {
-    // Darker PSX ambient + hemisphere fill
-    const hemi = new THREE.HemisphereLight(0x94a3b8, 0x05070a, 0.28);
+    // Deep Victorian Parlor chiaroscuro: cold 6500K shadow fill vs warm 2700K overhead tungsten
+    const hemi = new THREE.HemisphereLight(0x475569, 0x030407, 0.22);
     hemi.position.set(0, 8, 0);
     scene.add(hemi);
     this.lights.push(hemi);
+    this.hemiLight = hemi;
 
-    const ambient = new THREE.AmbientLight(0xffffff, 0.14);
+    const ambient = new THREE.AmbientLight(0xffffff, 0.1);
     scene.add(ambient);
     this.lights.push(ambient);
+    this.ambientLight = ambient;
 
-    // Subtle key light for soft shadows
-    const keyLight = new THREE.DirectionalLight(0xfff1d6, 0.95);
-    keyLight.position.set(4, 7, 4);
+    // Subtle warm key light with 2048x2048 soft shadows
+    const keyLight = new THREE.DirectionalLight(0xffdfb0, 0.85);
+    keyLight.position.set(3.5, 7, 3.5);
     keyLight.castShadow = true;
-    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.mapSize.set(2048, 2048);
     keyLight.shadow.camera.near = 1;
     keyLight.shadow.camera.far = 20;
     const d = 6;
@@ -116,35 +131,38 @@ export class LightingAndCamera {
     keyLight.shadow.camera.right = d;
     keyLight.shadow.camera.top = d;
     keyLight.shadow.camera.bottom = -d;
-    keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.bias = -0.0004;
     keyLight.shadow.normalBias = 0.02;
     scene.add(keyLight);
     this.lights.push(keyLight);
 
-    // Cool rim light
-    const rimLight = new THREE.DirectionalLight(0x475569, 0.45);
+    // Cold 6500K rim light for eerie silhouettes in the dark
+    const rimLight = new THREE.DirectionalLight(0x8ab4f8, 0.65);
     rimLight.position.set(-5, 5, -5);
     scene.add(rimLight);
     this.lights.push(rimLight);
+    this.rimLight = rimLight;
 
-    // Tight moody overhead interrogation spotlight over the center table
-    const interrogationSpot = new THREE.SpotLight(0xfde68a, 4.8, 12, Math.PI * 0.3, 0.65, 1.4);
-    interrogationSpot.position.set(0, 3.6, 0);
+    // Flickering warm 2700K overhead tungsten spotlight over the blood-debt table
+    const interrogationSpot = new THREE.SpotLight(0xffd9a0, 6.2, 13, Math.PI * 0.3, 0.72, 1.35);
+    interrogationSpot.position.set(0, 3.55, 0);
     interrogationSpot.target.position.set(0, 0, 0);
+    interrogationSpot.castShadow = true;
+    interrogationSpot.shadow.mapSize.set(1024, 1024);
+    interrogationSpot.shadow.bias = -0.0005;
     scene.add(interrogationSpot);
     scene.add(interrogationSpot.target);
     this.lights.push(interrogationSpot);
+    this.overheadSpot = interrogationSpot;
+  }
 
-    // Subtle dim police blue-red noir precinct accent lights
-    const policeBlue = new THREE.PointLight(0x2563eb, 0.4, 11, 1.5);
-    policeBlue.position.set(-4.2, 2.2, -4.2);
-    scene.add(policeBlue);
-    this.lights.push(policeBlue);
+  public setTensionState(aiming: boolean, urgent: boolean): void {
+    this.isAiming = aiming;
+    this.isUrgent = urgent;
+  }
 
-    const policeRed = new THREE.PointLight(0xdc2626, 0.32, 11, 1.5);
-    policeRed.position.set(4.2, 2.2, -4.2);
-    scene.add(policeRed);
-    this.lights.push(policeRed);
+  public triggerGunshotShake(): void {
+    this.shakeTimer = 0.24;
   }
 
   public setPovMode(mode: PovCameraMode, immediate = false): void {
@@ -213,6 +231,7 @@ export class LightingAndCamera {
 
   public update(dt: number): void {
     const clampedDt = Math.min(dt, 0.1);
+    this.elapsedTime += clampedDt;
     const posAlpha = 1 - Math.exp(-10 * clampedDt);
     const rotAlpha = 1 - Math.exp(-14 * clampedDt);
 
@@ -221,16 +240,58 @@ export class LightingAndCamera {
     this.currentYawOffset += (this.targetYawOffset - this.currentYawOffset) * rotAlpha;
     this.currentPitch += (this.targetPitch - this.currentPitch) * rotAlpha;
 
+    // Organic camera breathing (quickens under urgent timer or Aim Mode)
+    const stressed = this.isAiming || this.isUrgent;
+    const breathSpeed = stressed ? 3.4 : 1.25;
+    const breathAmp = stressed ? 0.0042 : 0.0016;
+    const breathPitch = Math.sin(this.elapsedTime * breathSpeed) * breathAmp;
+    const breathYaw = Math.cos(this.elapsedTime * breathSpeed * 0.5) * breathAmp * 0.6;
+
+    // Gunshot camera recoil / shake
+    let shakePitch = 0;
+    let shakeYaw = 0;
+    if (this.shakeTimer > 0) {
+      this.shakeTimer = Math.max(0, this.shakeTimer - clampedDt);
+      const decay = this.shakeTimer / 0.24;
+      shakePitch = 0.045 * decay + (Math.random() - 0.5) * 0.03 * decay;
+      shakeYaw = (Math.random() - 0.5) * 0.035 * decay;
+    }
+
     this.camera.rotation.set(
-      this.currentPitch,
-      this.currentBaseYaw + this.currentYawOffset,
+      this.currentPitch + breathPitch + shakePitch,
+      this.currentBaseYaw + this.currentYawOffset + breathYaw + shakeYaw,
       0
     );
+
+    // Aim Mode FOV tunnel vision (8° tighter)
+    const targetFov = this.isAiming && this.povMode === 'table' ? this.baseFov - 8 : this.baseFov;
+    if (Math.abs(this.currentFov - targetFov) > 0.05) {
+      this.currentFov += (targetFov - this.currentFov) * Math.min(1, clampedDt * 8);
+      this.camera.fov = this.currentFov;
+      this.camera.updateProjectionMatrix();
+    }
+
+    // Subtle organic tungsten overhead flicker & perimeter dimming in Aim Mode
+    if (this.overheadSpot) {
+      const flicker =
+        Math.sin(this.elapsedTime * 19.0) * 0.12 +
+        Math.sin(this.elapsedTime * 43.0) * 0.08 +
+        (Math.random() < 0.025 ? -0.65 : 0);
+      this.overheadSpot.intensity = Math.max(4.5, 6.2 + flicker);
+    }
+    if (this.hemiLight && this.ambientLight && this.rimLight) {
+      const dim = this.isAiming ? 0.55 : 1.0;
+      this.hemiLight.intensity = 0.22 * dim;
+      this.ambientLight.intensity = 0.1 * dim;
+      this.rimLight.intensity = 0.65 * (this.isAiming ? 0.8 : 1.0);
+    }
   }
 
   public resize(width: number, height: number): void {
     if (width <= 0 || height <= 0) return;
     this.camera.aspect = width / height;
+    // Narrow screens look wider, or the players and the board would fall outside the picture
+    this.baseFov = THREE.MathUtils.clamp(50 * (1.6 / this.camera.aspect), 50, 82);
     this.camera.updateProjectionMatrix();
   }
 

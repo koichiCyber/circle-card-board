@@ -1,3 +1,5 @@
+import type { OnlineInfo } from './net/protocol';
+
 export type SeatId = number;
 
 export type ZoneType = 'hand' | 'board_slot' | 'center' | 'deck' | 'discard';
@@ -22,6 +24,15 @@ export type GamePhase = 'menu' | 'lobby' | 'play';
 
 export type LangMode = 'vi' | 'en' | 'both';
 
+export const SEAT_COLORS: readonly string[] = [
+  '#e3b94e',
+  '#58d6a0',
+  '#60a5fa',
+  '#f472b6',
+  '#a78bfa',
+  '#fb7185',
+];
+
 export type NotebookMark = '' | 'x' | 'q' | 'v';
 
 export interface ManorCardDef {
@@ -40,6 +51,19 @@ export interface ManorRoleDef {
   descVi: string;
   descEn: string;
 }
+
+/**
+ * The people at the table, played by bots. They look into the murder; the suspects are
+ * only on the cards, so nobody you can see is ever the answer. Models: /models/<id>.glb.
+ */
+export const INVESTIGATORS: ReadonlyArray<{ id: string; name: string; job: string }> = [
+  { id: 'i0', name: 'Constable Briggs', job: 'Constable' },
+  { id: 'i1', name: 'Miss Harlow', job: 'Journalist' },
+  { id: 'i2', name: 'Dr. Crane', job: 'Coroner' },
+  { id: 'i3', name: 'Mr. Adeyemi', job: 'Lawyer' },
+  { id: 'i4', name: 'Mrs. Pike', job: 'Housekeeper' },
+  { id: 'i5', name: 'Miss Rhodes', job: 'Private investigator' },
+];
 
 export const MANOR_SUSPECTS: readonly ManorCardDef[] = [
   { id: 's0', label: 'Lady Evelyn', vi: 'Lady Evelyn', en: 'Lady Evelyn', category: 'suspect' },
@@ -93,8 +117,8 @@ export const MANOR_ROLES: Record<RoleType, ManorRoleDef> = {
     vi: 'Accomplice',
     en: 'Accomplice',
     team: 'bad',
-    descVi: 'Knows Suspect & Weapon. May withhold once; can only accuse from round 4 (Team) / 5 (FFA).',
-    descEn: 'Knows Suspect & Weapon. May withhold once; can only accuse from round 4 (Team) / 5 (FFA).',
+    descVi: 'Knows Suspect & Weapon. May withhold once; can only accuse in later rounds (the ACCUSE button shows when).',
+    descEn: 'Knows Suspect & Weapon. May withhold once; can only accuse in later rounds (the ACCUSE button shows when).',
   },
   police: {
     id: 'police',
@@ -188,9 +212,24 @@ export interface PendingDisprove {
   canLie: boolean;
 }
 
-export interface LogEntry {
-  vi: string;
-  en: string;
+/** One suggestion, as everyone at the table saw it. */
+export interface HistoryEntry {
+  id: number;
+  round: number;
+  by: number;
+  s: string;
+  w: string;
+  l: string;
+  /** Seats that said they have none, in the order they were asked. */
+  passed: number[];
+  answeredBy: number | null;
+  done: boolean;
+}
+
+export interface CategoryCount {
+  seat: number;
+  cat: CardCategory;
+  count: number;
 }
 
 export type TableAnimationEvent =
@@ -207,13 +246,21 @@ export type TableAnimationEvent =
     };
 
 export interface BoardStateSnapshot {
+  /** Set only while playing on the server. */
+  online?: OnlineInfo;
   phase: GamePhase;
-  roomCode: string;
   playerNames: string[];
   hostSeat: number;
+  /** Seats played by bots right now. */
+  botSeats: number[];
   lang: LangMode;
-  log: LogEntry[];
+  history: HistoryEntry[];
+  /** Player-made notebook marks, keyed by notebookMarkKey(cardKey, columnSeat). */
   nbMarksBySeat: Record<number, Record<string, NotebookMark>>;
+  /** Private answers from the Detective and Reporter powers. */
+  countsBySeat: Record<number, CategoryCount[]>;
+  /** Seats publicly shown not to be the Accomplice. */
+  clearedSeats: number[];
   localSeat: number;
   seatCount: number;
   activeSeat: SeatId;
@@ -227,7 +274,6 @@ export interface BoardStateSnapshot {
   rolesBySeat: Record<number, RoleType>;
   secretsBySeat: Record<number, string[]>;
   seenBySeat: Record<number, SeenCardRecord[]>;
-  notesBySeat: Record<number, string[]>;
   usedBySeat: Record<number, SeatUsageState>;
   pending: PendingDisprove | null;
   suggestsThisTurn: number;

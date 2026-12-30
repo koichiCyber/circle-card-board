@@ -11,6 +11,7 @@ import {
   type TableAnimationEvent,
 } from '../types';
 import { CARD_THICKNESS, CardMesh } from './CardMesh';
+import { OPPONENT_HAND_RADIUS } from './tableLayout';
 
 const ALL_MANOR_CARDS: readonly ManorCardDef[] = [
   ...MANOR_SUSPECTS,
@@ -231,15 +232,15 @@ export class CardManager {
           archDrop = seatHand.length > 5 ? 0.014 : 0.025;
           depthStep = 0.01;
         } else {
-          // Opponent box player holding smaller cards (0.46) at chest height (y ≈ 0.68)
-          baseRadius = 2.25;
-          baseY = 0.68;
+          // Opponent Victorian figure rests small cards (0.28) on the table edge, so their face and clothes show
+          baseRadius = OPPONENT_HAND_RADIUS;
+          baseY = 0.22;
           tiltX = effectiveFaceUp ? 0.98 : -0.98;
-          arcAngleStep = seatHand.length > 5 ? Math.min(0.11, 0.55 / spanCount) : 0.11;
-          const rawFan = seatHand.length > 5 ? Math.min(0.055, 0.3 / spanCount) : 0.055;
+          arcAngleStep = seatHand.length > 5 ? Math.min(0.08, 0.42 / spanCount) : 0.08;
+          const rawFan = seatHand.length > 5 ? Math.min(0.045, 0.24 / spanCount) : 0.045;
           fanStep = effectiveFaceUp ? -rawFan : rawFan;
-          archDrop = seatHand.length > 5 ? 0.01 : 0.018;
-          depthStep = 0.008;
+          archDrop = 0.008;
+          depthStep = 0.006;
         }
 
         const cardAngle = seatAngle + centeredIdx * arcAngleStep;
@@ -254,7 +255,7 @@ export class CardManager {
             isNew,
             tiltX,
             centeredIdx * fanStep,
-            isOpponentHand ? 0.46 : 0.58
+            isOpponentHand ? 0.28 : 0.46
           );
         }
       } else {
@@ -320,9 +321,9 @@ export class CardManager {
       .sort((a, b) => a.slotIndex - b.slotIndex);
     const midSlot = seatSlots[Math.floor(seatSlots.length / 2)];
     const angle = midSlot ? midSlot.rotationY : 0;
-    const radius = 2.25;
+    const radius = OPPONENT_HAND_RADIUS;
     return {
-      pos: new THREE.Vector3(Math.sin(angle) * radius, 0.68, Math.cos(angle) * radius),
+      pos: new THREE.Vector3(Math.sin(angle) * radius, 0.46, Math.cos(angle) * radius),
       angle,
     };
   }
@@ -370,11 +371,11 @@ export class CardManager {
           startRotY: origin.angle,
           startTiltX: 0.6,
           startFanY: 0,
-          holdPos: new THREE.Vector3(offsetsX[idx], offsetsY[idx], 0.55),
+          holdPos: new THREE.Vector3(offsetsX[idx], offsetsY[idx], 1.4),
           holdRotY: 0,
           holdTiltX: 0.85,
           holdFanY: fanAngles[idx],
-          endPos: new THREE.Vector3(offsetsX[idx], 0.12, 0.55),
+          endPos: new THREE.Vector3(offsetsX[idx], 0.12, 1.4),
           endRotY: 0,
           endTiltX: 0.3,
           endFanY: fanAngles[idx],
@@ -414,7 +415,7 @@ export class CardManager {
         ? sourceMesh.root.position.clone()
         : fromOrigin.pos.clone();
       const startQuat = sourceMesh ? sourceMesh.root.quaternion.clone() : undefined;
-      const startScale = sourceMesh ? sourceMesh.root.scale.x : 0.46;
+      const startScale = sourceMesh ? sourceMesh.root.scale.x : 0.34;
 
       if (sourceMesh && sourceCardId) {
         sourceMesh.root.visible = false;
@@ -437,7 +438,7 @@ export class CardManager {
 
       if (anim.toSeat === 0 && showFaceUp) {
         // Glide across the compact table in front of Seat 0's POV
-        holdPos = new THREE.Vector3(0, 1.12, 1.15);
+        holdPos = new THREE.Vector3(0, 1.25, 2.3);
         holdRotY = 0;
         holdTiltX = 0.85;
       } else {
@@ -511,11 +512,11 @@ export class CardManager {
           startRotY: origin.angle,
           startTiltX: 0.4,
           startFanY: 0,
-          holdPos: new THREE.Vector3(offsetsX[idx], 0.35, 0),
+          holdPos: new THREE.Vector3(offsetsX[idx], 0.35, 1),
           holdRotY: 0,
           holdTiltX: 0.28,
           holdFanY: 0,
-          endPos: new THREE.Vector3(offsetsX[idx], 0.04, 0),
+          endPos: new THREE.Vector3(offsetsX[idx], 0.04, 1),
           endRotY: 0,
           endTiltX: 0.05,
           endFanY: 0,
@@ -627,9 +628,9 @@ export class CardManager {
     camera.getWorldQuaternion(this.camQuat);
 
     const span = Math.max(1, count - 1);
-    const spacingX = count > 5 ? Math.min(0.145, 0.88 / span) : 0.145;
-    const fanStep = count > 5 ? Math.min(0.048, 0.26 / span) : 0.048;
-    const baseScale = (count > 6 ? 0.132 : 0.145) * (1 - this.povHandTuck * 0.45);
+    const spacingX = count > 5 ? Math.min(0.115, 0.72 / span) : 0.115;
+    const fanStep = count > 5 ? Math.min(0.042, 0.22 / span) : 0.042;
+    const baseScale = (count > 6 ? 0.106 : 0.116) * (1 - this.povHandTuck * 0.45);
     const tuckDrop = this.povHandTuck * 0.55;
 
     for (let i = 0; i < count; i++) {
@@ -646,7 +647,7 @@ export class CardManager {
 
       // Tucked low at bottom of POV; Inscryption-style hover pop-up lifts up & closer
       const localX = centeredIdx * spacingX;
-      const localY = -0.54 - Math.abs(centeredIdx) * 0.008 + lift - tuckDrop;
+      const localY = -0.56 - Math.abs(centeredIdx) * 0.006 + lift - tuckDrop;
       const localZ = -1.58 + centeredIdx * 0.004 + lift * 1.45;
 
       this.localCardPos.set(localX, localY, localZ).applyQuaternion(this.camQuat);
@@ -713,6 +714,10 @@ export class CardManager {
     if (this.hoveredCardId) {
       this.cardMeshes.get(this.hoveredCardId)?.setHovered(true);
     }
+  }
+
+  public getCardFaceCanvas(cardId: string): HTMLCanvasElement | null {
+    return this.cardMeshes.get(cardId)?.getFaceCanvas() ?? null;
   }
 
   public getHoveredCardId(): string | null {

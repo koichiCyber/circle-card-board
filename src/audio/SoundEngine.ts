@@ -4,6 +4,9 @@ export class SoundEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
   private noiseBuffer: AudioBuffer | null = null;
+  private heartbeatTimer: number | null = null;
+  private heartbeatActive = false;
+  private highTension = false;
 
   constructor() {
     try {
@@ -19,11 +22,62 @@ export class SoundEngine {
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
+    if (muted) {
+      this.stopHeartbeat();
+    }
     try {
       window.localStorage.setItem(MUTE_STORAGE_KEY, muted ? '1' : '0');
     } catch {
       // Ignore storage errors in restricted environments
     }
+  }
+
+  public dispose(): void {
+    this.stopHeartbeat();
+    if (this.ctx) {
+      this.ctx.close().catch(() => {});
+      this.ctx = null;
+    }
+  }
+
+  private stopHeartbeat(): void {
+    this.heartbeatActive = false;
+    if (this.heartbeatTimer !== null) {
+      window.clearTimeout(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  public updateTension(active: boolean, highTension: boolean): void {
+    if (!active || this.muted) {
+      this.stopHeartbeat();
+      return;
+    }
+    this.highTension = highTension;
+    if (!this.heartbeatActive) {
+      this.heartbeatActive = true;
+      this.scheduleNextHeartbeat();
+    }
+  }
+
+  private scheduleNextHeartbeat(): void {
+    if (!this.heartbeatActive || this.muted) {
+      this.heartbeatTimer = null;
+      return;
+    }
+    const bpm = this.highTension ? 128 : 62;
+    const intervalMs = Math.round(60000 / bpm);
+    this.heartbeatTimer = window.setTimeout(() => {
+      this.heartbeatTimer = null;
+      if (!this.heartbeatActive || this.muted) return;
+      if (this.ctx && this.ctx.state === 'running') {
+        const lubPeak = this.highTension ? 0.12 : 0.055;
+        const dubPeak = this.highTension ? 0.09 : 0.04;
+        this.tone(55, 38, 0.11, 'sine', lubPeak, 0);
+        this.tone(50, 34, 0.12, 'sine', dubPeak, 0.16);
+      }
+      this.scheduleNextHeartbeat();
+    }, intervalMs);
   }
 
   public toggleMuted(): boolean {
@@ -182,6 +236,8 @@ export class SoundEngine {
   public playGunshot(hit: boolean): void {
     this.tone(170, 38, 0.22, 'sawtooth', 0.2, 0);
     this.noiseBurst(0.16, 1300, 0.26);
+    // Post-gunshot tinnitus ring (~3.4kHz)
+    this.tone(3400, 3250, 1.4, 'sine', 0.022, 0.08);
     if (hit) {
       this.tone(330, 440, 0.24, 'triangle', 0.08, 0.12);
     } else {

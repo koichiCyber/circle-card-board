@@ -1,0 +1,18 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "manor-mystery-server",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-01",
+  "vars": { "SITES": "https://circle-card-board.vercel.app" },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ROOMS", "class_name": "Room" },
+      { "name": "MATCHMAKER", "class_name": "Matchmaker" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room", "Matchmaker"] }],
+  // Per address: enough for a household, too few to flood the free plan
+  "ratelimits": [
+    { "name": "NEW_TABLES", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } }
+  ]
+}
